@@ -67,6 +67,7 @@ import {
 import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
 import {
   shouldDropResponsesCommentaryEvent,
+  closeCommentaryIndexGap,
   createTranslateCommentaryFilter,
 } from "./responsesCommentaryDrop.ts";
 import { buildErrorBody } from "./error.ts";
@@ -1194,6 +1195,7 @@ export function createSSEStream(options: StreamOptions = {}) {
   // item id + output_index here and drop every matching follow-up event.
   const passthroughResponsesCommentaryItemIds = new Set<string>();
   const passthroughResponsesCommentaryIndexes = new Set<number>();
+  const passthroughResponsesDroppedIndexes = new Set<number>();
   const dropCommentary = createTranslateCommentaryFilter(targetFormat);
   // #5786 — highest Responses-API `sequence_number` already forwarded on this stream.
   // The Responses API guarantees a strictly increasing sequence_number, so any event at
@@ -2032,9 +2034,16 @@ export function createSSEStream(options: StreamOptions = {}) {
                       passthroughResponsesCommentaryIndexes
                     )
                   ) {
+                    if (typeof parsed.output_index === "number") {
+                      passthroughResponsesDroppedIndexes.add(parsed.output_index);
+                    }
                     clearPendingPassthroughEvent();
                     continue;
                   }
+                  const responsesIndexShifted = closeCommentaryIndexGap(
+                    parsed as JsonRecord,
+                    passthroughResponsesDroppedIndexes
+                  );
 
                   const responsesIdsNormalized = normalizeResponsesSseIds(parsed as JsonRecord);
                   const parsedResponse =
@@ -2212,7 +2221,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                   // Capture each completed output item so the final
                   // response.completed snapshot can be backfilled when upstream
                   // returns an empty `output` (happens with store: false).
-                  let responsesCommentaryStrippedFromCompleted = false;
+                  let responsesCommentaryStrippedFromSnapshot = false;
                   let responsesIdentityRestored = false;
                   if (parsed.type === "response.output_item.done" && parsed.item) {
                     emitSyntheticResponsesReasoningSummary(controller, parsed);
@@ -2246,25 +2255,25 @@ export function createSSEStream(options: StreamOptions = {}) {
                       }
                     }
                   }
+                  // #10156 — an upstream may echo a `phase:"commentary"` item back inside a
+                  // `response.output` snapshot (completed, incomplete, failed) even though its
+                  // live SSE frames were already dropped above. Keep both representations
+                  // consistent by applying the same drop here.
+                  if (shouldDropResponsesCommentary && Array.isArray(parsed.response?.output)) {
+                    const { items, changed } = filterResponsesCommentaryFromItems(
+                      parsed.response.output,
+                      isResponsesCommentaryMessageItem
+                    );
+                    if (changed) {
+                      parsed.response.output = items;
+                      responsesCommentaryStrippedFromSnapshot = true;
+                    }
+                  }
                   if (
                     parsed.type === "response.completed" &&
                     Array.isArray(parsed.response?.output) &&
                     parsed.response.output.length > 0
                   ) {
-                    // #10156 — an upstream may echo a `phase:"commentary"` item back
-                    // inside a non-empty terminal `output` array even though its live
-                    // SSE frames were already dropped above. Keep both representations
-                    // consistent by applying the same drop here.
-                    if (shouldDropResponsesCommentary) {
-                      const { items, changed } = filterResponsesCommentaryFromItems(
-                        parsed.response.output,
-                        isResponsesCommentaryMessageItem
-                      );
-                      if (changed) {
-                        parsed.response.output = items;
-                        responsesCommentaryStrippedFromCompleted = true;
-                      }
-                    }
                     // #18600 — restore the client's original tool names on the
                     // terminal snapshot BEFORE it seeds the backfill buffer, so
                     // the buffered copy matches what the client receives. The
@@ -2357,8 +2366,9 @@ export function createSSEStream(options: StreamOptions = {}) {
                     backfilled ||
                     textualToolCallBackfilled ||
                     responsesIdsNormalized ||
+                    responsesIndexShifted ||
                     usageNormalized ||
-                    responsesCommentaryStrippedFromCompleted ||
+                    responsesCommentaryStrippedFromSnapshot ||
                     responsesIdentityRestored
                   ) {
                     output = `data: ${JSON.stringify(parsed)}\n\n`;

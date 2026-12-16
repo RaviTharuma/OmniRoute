@@ -98,6 +98,24 @@ export function shouldDropResponsesCommentaryEvent(
   );
 }
 
+// A dropped item leaves a hole in `output_index`, while the terminal `output` array is
+// compacted. Clients that resolve items by position then read the wrong one, so close
+// the hole on every later event. `droppedIndexes` keeps the upstream numbering and, unlike
+// `commentaryIndexes`, is never cleared. Returns true when `parsed` was changed.
+export function closeCommentaryIndexGap(parsed: JsonRecord, droppedIndexes: Set<number>): boolean {
+  const outputIndex = extractEventOutputIndex(parsed);
+  if (outputIndex === null) return false;
+
+  let droppedBefore = 0;
+  for (const dropped of droppedIndexes) {
+    if (dropped < outputIndex) droppedBefore++;
+  }
+  if (droppedBefore === 0) return false;
+
+  parsed.output_index = outputIndex - droppedBefore;
+  return true;
+}
+
 // #6952 — TRANSLATE-mode chunk loop was missing this filter (only PASSTHROUGH
 // had it wired), so commentary-phase text leaked into the client. Own Sets +
 // the `targetFormat` gate, closed over so stream.ts (frozen) stays a one-liner.
