@@ -189,6 +189,7 @@ import { incrementCcDiscoveryHitCount } from "@/lib/db/ccDiscoveryMetrics";
 import { isUnifiedChatSourceModelSelectable } from "./catalogModelPolicy";
 import { decideHidePaid } from "./catalogPaidFilter";
 import { isModelExposureAllowed } from "@/shared/utils/modelExposureList";
+import { getComboAliasConnectionIds, getExactComboAliasTargets } from "./catalogComboAliases";
 import { collapseProviderPrefix, resolveProviderNodePrefix } from "@/shared/utils/modelIdPrefix";
 import { isCodexDiscoveryModelExcluded } from "@/shared/services/codexDiscoveryPolicy";
 import { buildErrorBody } from "@omniroute/open-sse/utils/error";
@@ -813,9 +814,14 @@ async function prepareCatalogBuild(
         combos as Parameters<typeof resolveNestedComboTargets>[1]
       ) as ComboCatalogTarget[]
   );
+  const exactAliasTargets = await getExactComboAliasTargets(resolvedComboTargets);
+  const getComboTargetAlias = (target: ComboCatalogTarget) =>
+    !target.providerId && target.provider === "unknown" && target.modelStr
+      ? exactAliasTargets.get(target.modelStr)
+      : undefined;
   const comboProviderIds = new Set(
     resolvedComboTargets.flatMap((target) => {
-      const resolved = getComboTargetModelId(target);
+      const resolved = getComboTargetModelId(target) ?? getComboTargetAlias(target);
       return resolved ? [resolved.providerId] : [];
     })
   );
@@ -838,8 +844,12 @@ async function prepareCatalogBuild(
   const getComboTargetCatalogMetadata = (
     target: ComboCatalogTarget
   ): ComboTargetCatalogMetadata | null => {
-    const targetModel = getComboTargetModelId(target);
+    const aliasTarget = getComboTargetAlias(target);
+    const targetModel = getComboTargetModelId(target) ?? aliasTarget;
     if (!targetModel) return null;
+    // Keep a hidden alias leaf unknown rather than dropping it from the intersection.
+    if (aliasTarget && isModelHiddenStrict(aliasTarget.providerId, aliasTarget.modelId))
+      return null;
 
     const canonical = getCanonicalModelMetadata({
       provider: targetModel.providerId,
@@ -850,6 +860,8 @@ async function prepareCatalogBuild(
 
     const providerId = canonical.provider || targetModel.providerId;
     const modelId = canonical.model || targetModel.modelId;
+    if (aliasTarget && (providerId !== aliasTarget.providerId || modelId !== aliasTarget.modelId))
+      return null;
     const providerAlias = providerIdToAlias[providerId] || PROVIDER_ID_TO_ALIAS[providerId];
     const allProviderConnections = getConnectionsForProvider(
       providerId,
@@ -865,6 +877,10 @@ async function prepareCatalogBuild(
       allProviderConnections.length > 0 || hasExplicitConnectionScope
         ? providerConnections.map((connection) => connection.id)
         : undefined;
+    const aliasConnectionIds = aliasTarget
+      ? getComboAliasConnectionIds(target, eligibleConnectionIds)
+      : undefined;
+    if (aliasConnectionIds?.length === 0) return null;
     const source = canonical.metadata.source;
     const connectionCatalog = comboSyncedModelsByProvider.get(providerId);
     // A `reasoning_efforts` model-capability override is operator-declared,
@@ -880,13 +896,14 @@ async function prepareCatalogBuild(
         ? []
         : getConnectionScopedEffortTiers(
             modelId,
-            target,
-            eligibleConnectionIds,
+            aliasConnectionIds ? {} : target,
+            aliasConnectionIds ?? eligibleConnectionIds,
             connectionCatalog || {},
             getRegistryModelThinkingEfforts(providerId, modelId),
             getRegistryThinkingEfforts(providerId, modelId),
             modelsDevEffortTiers
           );
+    if (aliasTarget && !connectionEfforts?.length) return null;
     if (
       connectionEfforts === undefined &&
       !source.providerRegistry &&

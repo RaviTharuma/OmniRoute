@@ -730,6 +730,153 @@ test("Ollama Cloud projects native efforts for base, tagged, and combo models", 
   }
 });
 
+test("nested combos advertise the shared efforts of an exact model alias target", async () => {
+  const provider = "grok-cli";
+  const modelId = "reasoning-fixture";
+  const alias = "reasoning-fixture-alias";
+  const hiddenModelId = "reasoning-fixture-hidden";
+  const hiddenAlias = "reasoning-fixture-hidden-alias";
+  const effortTiers = ["low", "medium", "high", "xhigh", "max"];
+  const directId = `${provider}/${modelId}`;
+  const child = "reasoning-fixture-child";
+  const parent = "reasoning-fixture-parent";
+  const connection = await providersDb.createProviderConnection({
+    provider,
+    authType: "oauth",
+    name: "reasoning-fixture-connection",
+    accessToken: "reasoning-fixture-token",
+    isActive: true,
+    testStatus: "active",
+  });
+  const fallback = await providersDb.createProviderConnection({
+    provider,
+    authType: "oauth",
+    name: "reasoning-fixture-fallback-connection",
+    accessToken: "reasoning-fixture-fallback-token",
+    isActive: true,
+    testStatus: "active",
+  });
+  await providersDb.createProviderConnection({
+    provider,
+    authType: "oauth",
+    name: "reasoning-fixture-unverified-connection",
+    accessToken: "reasoning-fixture-unverified-token",
+    isActive: true,
+    testStatus: "active",
+  });
+  await modelsDb.replaceSyncedAvailableModelsForConnection(provider, connection.id, [
+    { id: modelId, supportedThinkingEfforts: effortTiers },
+    { id: hiddenModelId, supportedThinkingEfforts: ["low"] },
+    { id: directId, supportedThinkingEfforts: ["medium"] },
+  ]);
+  await modelsDb.replaceSyncedAvailableModelsForConnection(provider, fallback.id, [
+    { id: modelId, supportedThinkingEfforts: ["low", "high"] },
+  ]);
+  await modelsDb.setModelAlias(alias, directId);
+  await modelsDb.setModelAlias(hiddenAlias, `${provider}/${hiddenModelId}`);
+  await modelsDb.setModelAlias("reasoning-fixture-prefixed-alias", `${provider}/${directId}`);
+  modelsDb.setModelIsHidden(provider, hiddenModelId, true);
+  await combosDb.createCombo({
+    name: child,
+    strategy: "priority",
+    models: [{ kind: "model", model: alias, connectionId: connection.id }],
+  });
+  await combosDb.createCombo({ name: parent, strategy: "priority", models: [child] });
+  await combosDb.createCombo({
+    name: "reasoning-fixture-qualified",
+    strategy: "priority",
+    models: [{ kind: "model", model: directId, connectionId: connection.id }],
+  });
+
+  await combosDb.createCombo({
+    name: "reasoning-fixture-unpinned",
+    strategy: "priority",
+    models: [{ kind: "model", model: alias }],
+  });
+  await combosDb.createCombo({
+    name: "reasoning-fixture-with-hidden-alias",
+    strategy: "priority",
+    models: [parent, { kind: "model", model: hiddenAlias, connectionId: connection.id }],
+  });
+  for (const [suffix, model, allowedConnectionIds] of [
+    ["fallback", alias, [connection.id, fallback.id]],
+    ["excluded-pin", alias, [fallback.id]],
+    ["prefixed", "reasoning-fixture-prefixed-alias", [connection.id]],
+  ] as const) {
+    await combosDb.createCombo({
+      name: `reasoning-fixture-${suffix}`,
+      strategy: "priority",
+      models: [{ kind: "model", model, connectionId: connection.id, allowedConnectionIds }],
+    });
+  }
+
+  const { getComboPreflightModelInfo } =
+    await import("../../src/sse/handlers/chat/comboPreflightModelInfo.ts");
+  const resolved = await getComboPreflightModelInfo(alias);
+  assert.equal(resolved?.provider, provider);
+  assert.equal(resolved?.model, modelId);
+  assert.equal(
+    (await getComboPreflightModelInfo("reasoning-fixture-prefixed-alias"))?.model,
+    directId
+  );
+
+  const { createApiKey } = await import("../../src/lib/db/apiKeys.ts");
+  const key = await createApiKey("reasoning-fixture-client", "reasoning-fixture-client");
+  const request = new Request("http://localhost/api/v1/models", {
+    headers: { Authorization: `Bearer ${key.key}` },
+  });
+  const response = await catalog.getUnifiedModelsResponse(request);
+  const body = (await response.json()) as {
+    data: Array<{ id: string; root?: string; capabilities?: { effort_tiers?: string[] } }>;
+  };
+  assert.equal(response.status, 200);
+  const direct = body.data.find((item) => item.root === modelId);
+  assert.ok(direct?.capabilities?.effort_tiers?.length);
+  const qualified = body.data.find((item) => item.id === "reasoning-fixture-qualified");
+  assert.deepEqual(qualified?.capabilities?.effort_tiers, effortTiers);
+  const combo = body.data.find((item) => item.id === parent);
+  assert.ok(combo);
+  assert.deepEqual(combo.capabilities?.effort_tiers, effortTiers);
+
+  const unpinned = body.data.find((item) => item.id === "reasoning-fixture-unpinned");
+  assert.ok(unpinned);
+  assert.equal(unpinned.capabilities?.effort_tiers, undefined);
+  const mixed = body.data.find((item) => item.id === "reasoning-fixture-with-hidden-alias");
+  assert.ok(mixed);
+  assert.equal(mixed.capabilities?.effort_tiers, undefined);
+  assert.ok(!body.data.some((item) => item.root === hiddenModelId));
+
+  const getTiers = (suffix: string, rows: typeof body.data) => {
+    const row = rows.find((item) => item.id === `reasoning-fixture-${suffix}`);
+    assert.ok(row);
+    return row.capabilities?.effort_tiers;
+  };
+  assert.ok(
+    capabilityOverrides.setModelCapabilityOverride(directId, "reasoning_efforts", "low,high")
+  );
+  try {
+    const overrideResponse = await catalog.getUnifiedModelsResponse(request);
+    assert.equal(overrideResponse.status, 200);
+    const overrideBody = (await overrideResponse.json()) as typeof body;
+    assert.deepEqual(
+      {
+        fallback: getTiers("fallback", body.data),
+        excludedPin: getTiers("excluded-pin", body.data),
+        prefixed: getTiers("prefixed", body.data),
+        excludedPinWithOverride: getTiers("excluded-pin", overrideBody.data),
+      },
+      {
+        fallback: ["low", "high"],
+        excludedPin: undefined,
+        prefixed: undefined,
+        excludedPinWithOverride: undefined,
+      }
+    );
+  } finally {
+    capabilityOverrides.removeModelCapabilityOverride(directId, "reasoning_efforts");
+  }
+});
+
 // #12798: an operator-flagged vision head (the dashboard "Vision capable"
 // toggle, #9195) with a synced capability row that carries limits but NO
 // modality data merged to `capabilities.vision: true` with an empty modality
