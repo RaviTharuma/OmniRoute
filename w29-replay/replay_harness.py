@@ -3,7 +3,18 @@ history handling so tests exercise the real thing rather than reimplementing
 the invariant. Everything is offline: the sender callback decides what a
 "model" would answer for each turn."""
 
+import copy
 import json
+
+
+def check_append_only(built, frozen):
+    """Serialize the history built so far and verify the append-only
+    invariant: every previously serialized item must be byte-identical.
+    Returns (serialized, ok). This is the exact assertion the live replay
+    pre-ingestion.py makes per turn (serialized[:len(previous)] == previous),
+    factored out so both the live replay and the regression tests share it."""
+    serialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
+    return serialized, serialized[:len(frozen)] == frozen
 
 
 def replay_turns(history_steps, sender, transforms=()):
@@ -29,8 +40,6 @@ def replay_turns(history_steps, sender, transforms=()):
       prefix_ok:  True if the append-only invariant held at every step
       violations: list of step indexes where earlier bytes changed
     """
-    import copy
-
     transform_map = dict(transforms)
     built = []
     frozen = []
@@ -40,8 +49,8 @@ def replay_turns(history_steps, sender, transforms=()):
         built.append(copy.deepcopy(item))
         if index in transform_map:
             transform_map[index](built)
-        serialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
-        if serialized[:len(frozen)] != frozen:
+        serialized, ok = check_append_only(built, frozen)
+        if not ok:
             violations.append(index)
         frozen = serialized
         if item["role"] == "tool":
