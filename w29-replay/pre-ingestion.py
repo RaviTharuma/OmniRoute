@@ -81,10 +81,11 @@ def main():
         'type': 'object', 'properties': {'turn': {'type': 'integer'}}, 'required': ['turn']}}}
     modes = ('raw', 'filtered') if mode == 'paired' else (mode,)
     exact_counts = {}
+    answers = expected_answers(seed)
     for mode in modes:
         session = uuid.uuid4().hex
         exact_counts[mode] = 0
-        for turn, (history, expected) in enumerate(zip(arms[mode], expected_answers(seed)), 1):
+        for turn, (history, expected) in enumerate(zip(arms[mode], answers), 1):
             payload = json.dumps(dict(model=model, messages=history, tools=[tool], tool_choice='none',
                                       prompt_cache_key=session, max_tokens=128)).encode()
             request = urllib.request.Request(base.rstrip('/') + '/chat/completions', payload, {
@@ -107,10 +108,21 @@ def main():
             cached = (usage.get('prompt_tokens_details') or {}).get('cached_tokens')
             exact = text.strip() == expected
             exact_counts[mode] += exact
+            if exact:
+                answer_class = 'exact'
+            elif text.strip() in answers[:turn - 1]:
+                answer_class = f'stale_turn_{answers.index(text.strip()) + 1}'
+            elif expected in text:
+                answer_class = 'extra_text'
+            elif not text.strip():
+                answer_class = 'empty'
+            else:
+                answer_class = 'other'
             print(datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
                   f'{mode} turn={turn} prompt={usage.get("prompt_tokens")} cached={cached} '
                   f'exact={exact} prefix=exact bytes={len(payload)} '
-                  f'gateway_request_id={request_id} response_id={data.get("id")}', flush=True)
+                  f'gateway_request_id={request_id} response_id={data.get("id")} '
+                  f'answer_class={answer_class}', flush=True)
     assert all(count == 8 for count in exact_counts.values()), exact_counts
     return 0
 

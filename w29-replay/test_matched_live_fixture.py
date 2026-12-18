@@ -61,7 +61,12 @@ class MatchedFixtureTest(unittest.TestCase):
                     turn = (len(requests) - 1) % 8 + 1
                     text = body['messages'][-1]['content'].splitlines()[-1].removeprefix('RESULT ')
                     if len(requests) > 8 and turn in wrong_turns:
-                        text = 'WRONG'
+                        if turn == 4:
+                            text = replay.expected_answers('matched')[0]
+                        elif turn == 5:
+                            text = f'RESULT {text}'
+                        else:
+                            text = 'WRONG'
                     response = io.BytesIO(json.dumps({
                         'choices': [{'message': {'content': text}}],
                     }).encode())
@@ -74,12 +79,16 @@ class MatchedFixtureTest(unittest.TestCase):
                 }, clear=True), patch.object(replay.sys, 'argv', [
                     '', 'https://fixture.invalid', 'gpt-luna', 'paired',
                 ]), patch.object(replay.urllib.request, 'build_opener') as opener, \
-                        contextlib.redirect_stdout(io.StringIO()):
+                        contextlib.redirect_stdout(io.StringIO()) as receipt:
                     opener.return_value.open.side_effect = reply
                     if wrong_turns:
                         with self.assertRaises(AssertionError) as failure:
                             replay.main()
                         self.assertEqual(failure.exception.args[0], {'raw': 8, 'filtered': 5})
+                        lines = receipt.getvalue().splitlines()
+                        for turn, classification in ((4, 'stale_turn_1'), (5, 'extra_text'), (7, 'other')):
+                            line = next(line for line in lines if f'filtered turn={turn} ' in line)
+                            self.assertIn(f'answer_class={classification}', line)
                     else:
                         self.assertEqual(replay.main(), 0)
 
