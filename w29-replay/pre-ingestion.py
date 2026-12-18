@@ -60,6 +60,20 @@ def build_requests(seed, mode):
         history.append({'role': 'assistant', 'content': expected})
 
 
+def count_structure(history, answers):
+    results = [item['content'].splitlines() for item in history if item['role'] == 'tool']
+    required = [f'RESULT {answer}' for answer in answers]
+    return {
+        'messages': len(history),
+        'tool_calls': sum(len(item.get('tool_calls', [])) for item in history),
+        'tool_results': len(results),
+        'progress_rows': [sum(line.startswith('progress row ') for line in lines) for lines in results],
+        'required_results': sum(lines[-1:] == [fact] for lines, fact in zip(results, required)),
+        'final_result_present': bool(required and results and
+                                     history[-1]['role'] == 'tool' and results[-1][-1:] == required[-1:]),
+    }
+
+
 def main():
     base, model, mode = sys.argv[1:]
     if urllib.parse.urlsplit(base).scheme != 'https' or mode not in {'raw', 'filtered', 'paired'}:
@@ -86,6 +100,7 @@ def main():
         session = uuid.uuid4().hex
         exact_counts[mode] = 0
         for turn, (history, expected) in enumerate(zip(arms[mode], answers), 1):
+            structure = json.dumps(count_structure(history, answers[:turn]), separators=(',', ':'))
             payload = json.dumps(dict(model=model, messages=history, tools=[tool], tool_choice='none',
                                       prompt_cache_key=session, max_tokens=128)).encode()
             request = urllib.request.Request(base.rstrip('/') + '/chat/completions', payload, {
@@ -95,13 +110,13 @@ def main():
                     data = json.load(response)
                     request_id = response.headers.get('x-request-id')
             except urllib.error.HTTPError as error:
-                print(f'{mode} turn={turn} HTTP {error.code}', flush=True)
+                print(f'{mode} turn={turn} HTTP {error.code} structure={structure}', flush=True)
                 return 1
             except (OSError, ValueError) as error:
-                print(f'{mode} turn={turn} {type(error).__name__}', flush=True)
+                print(f'{mode} turn={turn} {type(error).__name__} structure={structure}', flush=True)
                 return 1
             if not data.get('choices'):
-                print(f'{mode} turn={turn} missing choices', flush=True)
+                print(f'{mode} turn={turn} missing choices structure={structure}', flush=True)
                 return 1
             text = data['choices'][0]['message'].get('content') or ''
             usage = data.get('usage') or {}
@@ -122,7 +137,7 @@ def main():
                   f'{mode} turn={turn} prompt={usage.get("prompt_tokens")} cached={cached} '
                   f'exact={exact} prefix=exact bytes={len(payload)} '
                   f'gateway_request_id={request_id} response_id={data.get("id")} '
-                  f'answer_class={answer_class}', flush=True)
+                  f'answer_class={answer_class} structure={structure}', flush=True)
     assert all(count == 8 for count in exact_counts.values()), exact_counts
     return 0
 

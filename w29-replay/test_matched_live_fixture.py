@@ -9,6 +9,21 @@ replay = importlib.import_module('pre-ingestion')
 
 
 class MatchedFixtureTest(unittest.TestCase):
+    def test_turn_four_counts_detect_missing_result_without_exposing_it(self):
+        answers = replay.expected_answers('matched')[:4]
+        history = list(replay.build_requests('matched', 'filtered'))[3]
+        self.assertEqual(replay.count_structure(history, answers), {
+            'messages': 16, 'tool_calls': 4, 'tool_results': 4,
+            'progress_rows': [125] * 4, 'required_results': 4,
+            'final_result_present': True,
+        })
+        history[-1]['content'] = history[-1]['content'].rsplit('\n', 1)[0]
+        self.assertEqual(replay.count_structure(history, answers), {
+            'messages': 16, 'tool_calls': 4, 'tool_results': 4,
+            'progress_rows': [125] * 4, 'required_results': 3,
+            'final_result_present': False,
+        })
+
     def test_turn_number_guess_cannot_pass_without_reading_tool_output(self):
         def reply(request, timeout):
             body = json.loads(request.data)
@@ -89,6 +104,10 @@ class MatchedFixtureTest(unittest.TestCase):
                         for turn, classification in ((4, 'stale_turn_1'), (5, 'extra_text'), (7, 'other')):
                             line = next(line for line in lines if f'filtered turn={turn} ' in line)
                             self.assertIn(f'answer_class={classification}', line)
+                            structure = json.loads(line.split(' structure=', 1)[1])
+                            self.assertEqual(structure['required_results'], turn)
+                            self.assertTrue(structure['final_result_present'])
+                            self.assertNotIn(replay.expected_answers('matched')[0], line)
                     else:
                         self.assertEqual(replay.main(), 0)
 
