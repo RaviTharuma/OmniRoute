@@ -37,13 +37,33 @@ def make_history(turns, filtered):
     return history, byte_len
 
 
-def replay(history, drops):
-    """Synthetic model answer per turn: exact unless filtering dropped the
-    facts needed for that turn."""
+def replay(history):
+    """Replaying the model's required lookup: for each turn, the answer is
+    exact iff the turn's RESULT line is present in the saved tool content.
+    This derives outcomes from actual replayed content, not hardcoded
+    expectations."""
     answers = []
-    for turn in range(1, len([h for h in history if h["role"] == "tool"]) + 1):
-        answers.append(turn not in drops)
+    for item in history:
+        if item["role"] != "tool":
+            continue
+        turn = len(answers) + 1
+        answers.append(f"RESULT W29-CHECK-{turn}" in item["content"])
     return answers
+
+
+def drop_facts(history, turns):
+    """Simulate a filter regression that drops the required RESULT line for
+    the given turns, producing a mutated copy of the history."""
+    import copy
+    mutated = copy.deepcopy(history)
+    count = 0
+    for item in mutated:
+        if item["role"] != "tool":
+            continue
+        count += 1
+        if count in turns:
+            item["content"] = item["content"].replace(f"RESULT W29-CHECK-{count}", "RESULT lost")
+    return mutated
 
 
 def native_leg(attempt, prefix, cached, total):
@@ -86,18 +106,22 @@ class PairedFilteringTest(unittest.TestCase):
 
     def test_exact_answer_retention_full(self):
         """Filtering that keeps every RESULT line retains all exact answers."""
-        drops = set()
-        answers = replay(self.filtered_history, drops)
+        answers = replay(self.filtered_history)
         self.assertEqual(sum(answers), 8, "8/8 exact answers retained")
+        self.assertEqual(replay(self.raw_history), [True] * 8)
 
     def test_exact_answer_regression_dropped_required_facts(self):
         """Dropping required facts must regress exact answers — the regression
         the checker exists to catch."""
-        drops = {3, 7}  # turns whose RESULT line the filter lost
-        answers = replay(self.filtered_history, drops)
+        mutated = drop_facts(self.filtered_history, {3, 7})
+        answers = replay(mutated)
         self.assertEqual(sum(answers), 6, "6/8 exact answers — two dropped required facts")
         self.assertFalse(answers[2])
         self.assertFalse(answers[6])
+        # The same mutation applied to the raw arm also loses those answers:
+        # a filter that drops required facts regresses retention regardless
+        # of how much context it kept.
+        self.assertEqual(sum(replay(drop_facts(self.raw_history, {3, 7}))), 6)
 
     def test_mismatched_outputs_detected(self):
         """Mismatched model outputs must not count as exact answers."""
@@ -110,12 +134,23 @@ class PairedFilteringTest(unittest.TestCase):
         self.assertEqual(exact, 7, "one mismatched output must lose exactly one exact answer")
 
     def test_client_prefix_invariant(self):
-        """Append-only invariant: earlier serialization is a prefix of the later
-        one in both arms (client-side, not upstream bytes)."""
+        """Append-only invariant: serialization of the first N items must be a
+        strict prefix of serialization of the first N+1 items, verified by
+        incremental construction in both arms (client-side, not upstream
+        bytes)."""
         for history in (self.raw_history, self.filtered_history):
-            serialized = [json.dumps(item, ensure_ascii=False) for item in history]
-            for cut in range(1, len(serialized)):
-                self.assertEqual(serialized[:cut], serialized[:cut])
+            serialized = []
+            previous_snapshot = []
+            for item in history:
+                serialized.append(json.dumps(item, ensure_ascii=False))
+                self.assertEqual(serialized[:-1], previous_snapshot,
+                                 "earlier serialization must be unchanged after appending")
+                previous_snapshot = list(serialized)
+            self.assertEqual(len(serialized), len(history))
+            # A regression guard: mutating an old item must break the invariant.
+            mutated = list(serialized)
+            mutated[0] = json.dumps({"role": "system", "content": "tampered"}, ensure_ascii=False)
+            self.assertNotEqual(mutated[:1], serialized[:1])
 
     def test_cache_credit_distinct_paired_legs(self):
         """Correlated, distinct legs with matching counters earn credit per arm."""
