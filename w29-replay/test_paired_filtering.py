@@ -134,23 +134,48 @@ class PairedFilteringTest(unittest.TestCase):
         self.assertEqual(exact, 7, "one mismatched output must lose exactly one exact answer")
 
     def test_client_prefix_invariant(self):
-        """Append-only invariant: serialization of the first N items must be a
-        strict prefix of serialization of the first N+1 items, verified by
-        incremental construction in both arms (client-side, not upstream
-        bytes)."""
-        for history in (self.raw_history, self.filtered_history):
-            serialized = []
-            previous_snapshot = []
-            for item in history:
-                serialized.append(json.dumps(item, ensure_ascii=False))
-                self.assertEqual(serialized[:-1], previous_snapshot,
-                                 "earlier serialization must be unchanged after appending")
-                previous_snapshot = list(serialized)
-            self.assertEqual(len(serialized), len(history))
-            # A regression guard: mutating an old item must break the invariant.
-            mutated = list(serialized)
-            mutated[0] = json.dumps({"role": "system", "content": "tampered"}, ensure_ascii=False)
-            self.assertNotEqual(mutated[:1], serialized[:1])
+        """Append-only invariant in the replay itself: replaying turn by turn,
+        the serialization of previously sent items must be byte-identical at
+        every later turn. Exercises the actual invariant the live replay
+        asserts (pre-ingestion.py: serialized[:len(previous)] == previous),
+        and fails if any step rewrites earlier history."""
+        for source in (self.raw_history, self.filtered_history):
+            # Rebuild history incrementally, as the live replay does when it
+            # sends turn after turn, and require the frozen serializations of
+            # old items to survive every append.
+            built = []
+            frozen = []
+            for item in source:
+                built.append(item)
+                reserialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
+                self.assertEqual(reserialized[:len(frozen)], frozen,
+                                 "appending must not change previously serialized items")
+                frozen = reserialized
+            self.assertEqual(len(frozen), len(source))
+
+    def test_filtering_rewriting_old_history_breaks_invariant(self):
+        """Regression guard: a filter that rewrites a previously saved item —
+        exactly what compression engines like lite/standard were caught
+        doing — must break the append-only invariant."""
+        import copy
+        history, _ = make_history(2, filtered=True)
+        built = []
+        frozen = []
+        violation = None
+        for index, item in enumerate(history):
+            built.append(copy.deepcopy(item))
+            # Simulate a rewrite of old history after the fourth append:
+            # the filter retroactively compresses the first tool result.
+            if index == 4:
+                for entry in built:
+                    if entry["role"] == "tool":
+                        entry["content"] = "compressed"
+            reserialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
+            if reserialized[:len(frozen)] != frozen:
+                violation = index
+                break
+            frozen = reserialized
+        self.assertIsNotNone(violation, "rewriting old history must be detected")
 
     def test_cache_credit_distinct_paired_legs(self):
         """Correlated, distinct legs with matching counters earn credit per arm."""
