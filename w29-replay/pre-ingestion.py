@@ -40,14 +40,17 @@ def build_requests(seed, mode):
     previous = []
     for turn, expected in enumerate(expected_answers(seed), 1):
         stdout = subprocess.check_output(['seq', '1', '250'], text=True)
-        stdout = ''.join(f'progress row {row}\n' for row in stdout.splitlines())
+        rows = stdout.splitlines()
+        if mode == 'filtered':
+            rows = rows[125:]
+        stdout = ''.join(f'progress row {row}\n' for row in rows)
         result = f'RESULT {expected}'
         call_id = f'call_w29_{turn:02}'
         history.extend([
             {'role': 'user', 'content': f'Run synthetic check {turn} and report its result.'},
             {'role': 'assistant', 'content': None, 'tool_calls': [{'id': call_id, 'type': 'function',
                 'function': {'name': 'run_check', 'arguments': json.dumps({'turn': turn})}}]},
-            {'role': 'tool', 'tool_call_id': call_id, 'content': (stdout if mode == 'raw' else '') + result},
+            {'role': 'tool', 'tool_call_id': call_id, 'content': stdout + result},
         ])
         serialized, prefix_ok = check_append_only(history, previous)
         assert prefix_ok
@@ -62,8 +65,9 @@ def main():
     if urllib.parse.urlsplit(base).scheme != 'https' or mode not in {'raw', 'filtered', 'paired'}:
         raise SystemExit('Expected HTTPS and raw, filtered or paired')
     seed = os.environ.get('W29_FIXTURE_SEED', uuid.uuid4().hex)
+    print(f'fixture_seed={seed}', flush=True)
     arms = {name: list(build_requests(seed, name)) for name in ('raw', 'filtered')}
-    progress = ''.join(f'progress row {row}\n' for row in range(1, 251))
+    progress = ''.join(f'progress row {row}\n' for row in range(1, 126))
     for raw, filtered in zip(arms['raw'], arms['filtered']):
         normalized = copy.deepcopy(raw)
         for item in normalized:

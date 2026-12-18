@@ -53,3 +53,15 @@ proof and not billed savings. Nothing here changes that verdict: adoption
 remains "don't" until the gateway owner provides correlated upstream
 evidence through an approved isolated route (W31 owns the scorer, W70 owns
 PRs).
+
+## Conservative matched live candidate (18 Dec 2026)
+
+`pre-ingestion.py ... gpt-luna paired` drops only the first 125 of 250
+synthetic progress rows, preserving the final 125 rows and exact opaque
+RESULT fact in every tool output. The offline matched fixture checks all
+eight turns and rejects incorrect answers at turns 4, 5 and 7. The older
+receipt recorded only pass/fail and not the seed or wrong text; the reason
+for the model errors is not established. This candidate tests whether a
+larger retained context helps, not a proven fix. Each new receipt prints
+the synthetic seed for replay. Both arms must reach 8/8 and save bytes;
+native attribution remains separate.

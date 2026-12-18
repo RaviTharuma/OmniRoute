@@ -36,17 +36,19 @@ class MatchedFixtureTest(unittest.TestCase):
         filtered = list(replay.build_requests('seed', 'filtered'))
         self.assertEqual(len(raw), 8)
         self.assertEqual(len(filtered), 8)
-        facts = [item[-1]['content'] for item in filtered]
+        facts = [item[-1]['content'].splitlines()[-1] for item in filtered]
         self.assertEqual(len(set(facts)), 8)
         self.assertTrue(set(facts).isdisjoint(
-            item[-1]['content'] for item in replay.build_requests('other seed', 'filtered')))
+            item[-1]['content'].splitlines()[-1] for item in replay.build_requests('other seed', 'filtered')))
         for turn, (a, b) in enumerate(zip(raw, filtered), 1):
             self.assertEqual(a[-1]['content'].splitlines()[-1], facts[turn - 1])
             self.assertTrue(facts[turn - 1].startswith('RESULT W29-CHECK-'))
             for item in a:
                 if item['role'] == 'tool':
-                    item['content'] = item['content'].splitlines()[-1]
+                    item['content'] = '\n'.join(item['content'].splitlines()[125:])
             self.assertEqual(a, b)
+            self.assertEqual(b[-1]['content'].splitlines()[:-1],
+                             [f'progress row {row}' for row in range(126, 251)])
 
     def test_paired_run_rejects_wrong_answers_without_rewriting_history(self):
         for wrong_turns in (set(), {4, 5, 7}):
@@ -85,6 +87,6 @@ class MatchedFixtureTest(unittest.TestCase):
                 for raw, filtered in zip(requests[:8], requests[8:]):
                     for message in raw['messages']:
                         if message['role'] == 'tool':
-                            message['content'] = message['content'].splitlines()[-1]
+                            message['content'] = '\n'.join(message['content'].splitlines()[125:])
                     self.assertEqual(raw['messages'], filtered['messages'])
                     self.assertNotIn('WRONG', [m.get('content') for m in filtered['messages']])
