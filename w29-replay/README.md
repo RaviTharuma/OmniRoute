@@ -7,6 +7,11 @@ bytes and cache counters are correlated fixtures, not billed or upstream data.
 
 ## What it exercises
 
+`replay_harness.py` factors the append-only replay and prefix assertion out
+of `pre-ingestion.py` so tests exercise the real replay code path — not a
+local reimplementation. It accepts optional mid-stream transforms modeling a
+filter/compression engine that rewrites previously saved items.
+
 `test_paired_filtering.py` builds paired synthetic chat histories that vary
 **only** in one-time pre-ingestion filtering: the raw arm keeps 250 progress
 lines in each of 8 tool results; the filtered arm drops them before saving,
@@ -17,9 +22,13 @@ keeping only the `RESULT W29-CHECK-<turn>` line. Assertions:
   (93.11% of the serialized payload). Per-turn dropped payload is the 250
   progress lines plus one byte per newline re-escaped by JSON serialization.
 - Exact answer retention: 8/8 when filtering keeps the required facts
-  (RESULT lines); 6/8 when required facts are dropped — the regression case.
-- Mismatched model outputs (stale echo) lose exactly one exact answer each.
-- Append-only client prefix invariant holds in both arms.
+  (RESULT lines); 6/8 when required facts are dropped — the regression case,
+  scored through the harness's model surrogate.
+- Mismatched model outputs (stale echo via the harness) lose exactly one
+  exact answer each.
+- Append-only client prefix invariant holds in both arms through the shared
+  harness, and a mid-stream rewrite of a saved tool result is detected as a
+  violation.
 - `cache_usage.report_pair` / `report_usage` never credit reused upstream
   request IDs, `cached > input` conflicts, or missing native input counts.
 

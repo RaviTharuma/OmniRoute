@@ -7,11 +7,13 @@ Everything is offline: no gateway, account or credential operations. This is
 not a live cache claim.
 """
 
+import copy
 import hashlib
 import json
 import unittest
 
 from cache_usage import report_pair, report_usage
+from replay_harness import exact_answer_sender, replay_turns
 
 
 def make_history(turns, filtered):
@@ -54,7 +56,6 @@ def replay(history):
 def drop_facts(history, turns):
     """Simulate a filter regression that drops the required RESULT line for
     the given turns, producing a mutated copy of the history."""
-    import copy
     mutated = copy.deepcopy(history)
     count = 0
     for item in mutated:
@@ -105,77 +106,76 @@ class PairedFilteringTest(unittest.TestCase):
         self.assertGreater(saving_pct, 80.0)
 
     def test_exact_answer_retention_full(self):
-        """Filtering that keeps every RESULT line retains all exact answers."""
-        answers = replay(self.filtered_history)
-        self.assertEqual(sum(answers), 8, "8/8 exact answers retained")
-        self.assertEqual(replay(self.raw_history), [True] * 8)
+        """Filtering that keeps every RESULT line retains all exact answers —
+        scored through the shared replay harness and its model surrogate."""
+        for history in (self.raw_history, self.filtered_history):
+            result = replay_turns(history, exact_answer_sender)
+            expected = [f"W29-CHECK-{turn}" for turn in range(1, 9)]
+            self.assertEqual(result["answers"], expected, "8/8 exact answers retained")
+            self.assertTrue(result["prefix_ok"])
 
     def test_exact_answer_regression_dropped_required_facts(self):
         """Dropping required facts must regress exact answers — the regression
-        the checker exists to catch."""
+        the checker exists to catch, measured by the harness."""
         mutated = drop_facts(self.filtered_history, {3, 7})
-        answers = replay(mutated)
-        self.assertEqual(sum(answers), 6, "6/8 exact answers — two dropped required facts")
-        self.assertFalse(answers[2])
-        self.assertFalse(answers[6])
+        result = replay_turns(mutated, exact_answer_sender)
+        exact = sum(answer == f"W29-CHECK-{turn}"
+                    for turn, answer in enumerate(result["answers"], 1))
+        self.assertEqual(exact, 6, "6/8 exact answers — two dropped required facts")
+        self.assertNotEqual(result["answers"][2], "W29-CHECK-3")
+        self.assertNotEqual(result["answers"][6], "W29-CHECK-7")
         # The same mutation applied to the raw arm also loses those answers:
         # a filter that drops required facts regresses retention regardless
         # of how much context it kept.
-        self.assertEqual(sum(replay(drop_facts(self.raw_history, {3, 7}))), 6)
+        raw_mutated = replay_turns(drop_facts(self.raw_history, {3, 7}), exact_answer_sender)
+        exact_raw = sum(answer == f"W29-CHECK-{turn}"
+                        for turn, answer in enumerate(raw_mutated["answers"], 1))
+        self.assertEqual(exact_raw, 6)
 
     def test_mismatched_outputs_detected(self):
-        """Mismatched model outputs must not count as exact answers."""
-        # Simulate the model echoing a stale/wrong result for turn 5.
-        expected = {turn: f"W29-CHECK-{turn}" for turn in range(1, 9)}
-        wrong_output = "W29-CHECK-4"  # regressed: repeated previous line
-        scored = {turn: (wrong_output if turn == 5 else expected[turn])
-                  for turn in range(1, 9)}
-        exact = sum(scored[t].strip() == expected[t] for t in range(1, 9))
+        """A sender returning stale/wrong output must lose exact answers in
+        the harness scoring — mismatched outputs are never counted exact."""
+        expected = [f"W29-CHECK-{turn}" for turn in range(1, 9)]
+
+        def stale_sender(messages, turn):
+            if turn == 5:
+                return "W29-CHECK-4"  # regressed: echoes previous line
+            return exact_answer_sender(messages, turn)
+
+        result = replay_turns(self.filtered_history, stale_sender)
+        exact = sum(answer == expected[turn - 1]
+                    for turn, answer in enumerate(result["answers"], 1))
         self.assertEqual(exact, 7, "one mismatched output must lose exactly one exact answer")
+        self.assertEqual(result["answers"][4], "W29-CHECK-4")
 
     def test_client_prefix_invariant(self):
-        """Append-only invariant in the replay itself: replaying turn by turn,
-        the serialization of previously sent items must be byte-identical at
-        every later turn. Exercises the actual invariant the live replay
-        asserts (pre-ingestion.py: serialized[:len(previous)] == previous),
-        and fails if any step rewrites earlier history."""
-        for source in (self.raw_history, self.filtered_history):
-            # Rebuild history incrementally, as the live replay does when it
-            # sends turn after turn, and require the frozen serializations of
-            # old items to survive every append.
-            built = []
-            frozen = []
-            for item in source:
-                built.append(item)
-                reserialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
-                self.assertEqual(reserialized[:len(frozen)], frozen,
-                                 "appending must not change previously serialized items")
-                frozen = reserialized
-            self.assertEqual(len(frozen), len(source))
+        """Append-only invariant exercised through the shared harness: for
+        intact histories the invariant holds at every step in both arms."""
+        for history in (self.raw_history, self.filtered_history):
+            result = replay_turns(history, exact_answer_sender)
+            self.assertTrue(result["prefix_ok"], f"violations at {result['violations']}")
 
     def test_filtering_rewriting_old_history_breaks_invariant(self):
-        """Regression guard: a filter that rewrites a previously saved item —
-        exactly what compression engines like lite/standard were caught
-        doing — must break the append-only invariant."""
-        import copy
+        """Regression guard: a filter or compression engine that rewrites a
+        previously saved item mid-stream — the failure mode lite/standard
+        engines were caught in — must surface as a prefix violation in the
+        shared harness itself."""
+
+        def compress_first_tool(built):
+            for entry in built:
+                if entry["role"] == "tool":
+                    entry["content"] = "compressed"
+                    break
+
         history, _ = make_history(2, filtered=True)
-        built = []
-        frozen = []
-        violation = None
-        for index, item in enumerate(history):
-            built.append(copy.deepcopy(item))
-            # Simulate a rewrite of old history after the fourth append:
-            # the filter retroactively compresses the first tool result.
-            if index == 4:
-                for entry in built:
-                    if entry["role"] == "tool":
-                        entry["content"] = "compressed"
-            reserialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
-            if reserialized[:len(frozen)] != frozen:
-                violation = index
-                break
-            frozen = reserialized
-        self.assertIsNotNone(violation, "rewriting old history must be detected")
+        result = replay_turns(history, exact_answer_sender,
+                              transforms=[(4, compress_first_tool)])
+        self.assertFalse(result["prefix_ok"])
+        self.assertEqual(result["violations"], [4],
+                         "the rewrite at step 4 must be detected at step 4")
+        # Control: identical history without the transform stays clean.
+        clean = replay_turns(history, exact_answer_sender)
+        self.assertTrue(clean["prefix_ok"])
 
     def test_cache_credit_distinct_paired_legs(self):
         """Correlated, distinct legs with matching counters earn credit per arm."""
