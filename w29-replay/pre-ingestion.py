@@ -1,6 +1,7 @@
 """Compare raw vs once-filtered synthetic tool output, not an RTK implementation."""
 import datetime
 import copy
+from itertools import zip_longest
 import json
 import os
 import random
@@ -31,6 +32,10 @@ def expected_answers(seed):
     return [f'W29-CHECK-{rng.randbytes(8).hex()}' for _ in range(8)]
 
 
+def tool_call_id(turn):
+    return f'call_w29_{turn:02}'
+
+
 def build_requests(seed, mode):
     rng = random.Random(seed)
     fixture = '\n'.join(rng.randbytes(32).hex() for _ in range(180))
@@ -45,7 +50,7 @@ def build_requests(seed, mode):
             rows = rows[125:]
         stdout = ''.join(f'progress row {row}\n' for row in rows)
         result = f'RESULT {expected}'
-        call_id = f'call_w29_{turn:02}'
+        call_id = tool_call_id(turn)
         history.extend([
             {'role': 'user', 'content': f'Run synthetic check {turn} and report its result.'},
             {'role': 'assistant', 'content': None, 'tool_calls': [{'id': call_id, 'type': 'function',
@@ -61,14 +66,20 @@ def build_requests(seed, mode):
 
 
 def count_structure(history, answers):
-    results = [item['content'].splitlines() for item in history if item['role'] == 'tool']
+    tools = [item for item in history if item['role'] == 'tool']
+    results = [item['content'].splitlines() for item in tools]
     required = [f'RESULT {answer}' for answer in answers]
+    observed = [(item.get('tool_call_id'), lines[-1:]) for item, lines in zip(tools, results)]
+    expected = [(tool_call_id(turn), [fact]) for turn, fact in enumerate(required, 1)]
+    matches = [actual == wanted for actual, wanted in zip_longest(observed, expected)]
     return {
         'messages': len(history),
         'tool_calls': sum(len(item.get('tool_calls', [])) for item in history),
         'tool_results': len(results),
         'progress_rows': [sum(line.startswith('progress row ') for line in lines) for lines in results],
         'required_results': sum(lines[-1:] == [fact] for lines, fact in zip(results, required)),
+        'matched_results': sum(matches),
+        'first_differing_turn': next((turn for turn, match in enumerate(matches, 1) if not match), None),
         'final_result_present': bool(required and results and
                                      history[-1]['role'] == 'tool' and results[-1][-1:] == required[-1:]),
     }
@@ -100,7 +111,9 @@ def main():
         session = uuid.uuid4().hex
         exact_counts[mode] = 0
         for turn, (history, expected) in enumerate(zip(arms[mode], answers), 1):
-            structure = json.dumps(count_structure(history, answers[:turn]), separators=(',', ':'))
+            counts = count_structure(history, answers[:turn])
+            structure = json.dumps(counts, separators=(',', ':'))
+            assert counts['first_differing_turn'] is None, f'{mode} turn={turn} context mismatch {structure}'
             payload = json.dumps(dict(model=model, messages=history, tools=[tool], tool_choice='none',
                                       prompt_cache_key=session, max_tokens=128)).encode()
             request = urllib.request.Request(base.rstrip('/') + '/chat/completions', payload, {

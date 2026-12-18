@@ -1,4 +1,5 @@
 import importlib
+import copy
 import contextlib
 import io
 import json
@@ -9,6 +10,28 @@ replay = importlib.import_module('pre-ingestion')
 
 
 class MatchedFixtureTest(unittest.TestCase):
+    def test_turn_four_checks_ordered_result_identity_not_just_count(self):
+        answers = replay.expected_answers('matched')[:4]
+        for mode in ('raw', 'filtered'):
+            history = list(replay.build_requests('matched', mode))[3]
+            for case, expected in (
+                ('intact', (4, 4, None)), ('drop', (3, 1, 2)),
+                ('duplicate', (4, 3, 2)), ('reorder_ids', (4, 2, 2)),
+            ):
+                with self.subTest(mode=mode, case=case):
+                    request = copy.deepcopy(history)
+                    results = [item for item in request if item['role'] == 'tool']
+                    if case == 'drop':
+                        request.remove(results[1])
+                    elif case == 'duplicate':
+                        results[1].update(results[0])
+                    elif case == 'reorder_ids':
+                        results[1]['tool_call_id'], results[2]['tool_call_id'] = (
+                            results[2]['tool_call_id'], results[1]['tool_call_id'])
+                    structure = replay.count_structure(request, answers)
+                    self.assertEqual((structure['tool_results'], structure['matched_results'],
+                                      structure['first_differing_turn']), expected)
+
     def test_turn_four_counts_detect_missing_result_without_exposing_it(self):
         answers = replay.expected_answers('matched')[:4]
         history = list(replay.build_requests('matched', 'filtered'))[3]
@@ -16,12 +39,14 @@ class MatchedFixtureTest(unittest.TestCase):
             'messages': 16, 'tool_calls': 4, 'tool_results': 4,
             'progress_rows': [125] * 4, 'required_results': 4,
             'final_result_present': True,
+            'matched_results': 4, 'first_differing_turn': None,
         })
         history[-1]['content'] = history[-1]['content'].rsplit('\n', 1)[0]
         self.assertEqual(replay.count_structure(history, answers), {
             'messages': 16, 'tool_calls': 4, 'tool_results': 4,
             'progress_rows': [125] * 4, 'required_results': 3,
             'final_result_present': False,
+            'matched_results': 3, 'first_differing_turn': 4,
         })
 
     def test_turn_number_guess_cannot_pass_without_reading_tool_output(self):
@@ -107,6 +132,8 @@ class MatchedFixtureTest(unittest.TestCase):
                             structure = json.loads(line.split(' structure=', 1)[1])
                             self.assertEqual(structure['required_results'], turn)
                             self.assertTrue(structure['final_result_present'])
+                            self.assertEqual(structure['matched_results'], turn)
+                            self.assertIsNone(structure['first_differing_turn'])
                             self.assertNotIn(replay.expected_answers('matched')[0], line)
                     else:
                         self.assertEqual(replay.main(), 0)
