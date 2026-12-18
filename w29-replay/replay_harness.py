@@ -7,6 +7,29 @@ import copy
 import json
 
 
+def diagnose_turn(exact, answer_matches_expected, received_structure):
+    """Use independent, same-turn observations, never reconstructed history.
+
+    answer_matches_expected is an independent comparison against the expected
+    fact using the same whitespace contract as the scorer. received_structure
+    is the output of count_structure on the observed receiver-side history.
+    Neither observation requires storing answer or tool text in a receipt.
+    """
+    if type(answer_matches_expected) is not bool:
+        return 'unknown', 'answer_matches_expected'
+    if exact != answer_matches_expected:
+        return 'scorer_error', None
+    if exact:
+        return 'exact', None
+    if received_structure is None or 'first_differing_turn' not in received_structure:
+        return 'unknown', 'received_structure'
+    if received_structure['first_differing_turn'] is not None:
+        return 'missing_context', received_structure['first_differing_turn']
+    if received_structure.get('final_result_present') is not True:
+        return 'unknown', 'received_structure'
+    return 'wrong_answer_intact_context', None
+
+
 def check_append_only(built, frozen):
     """Serialize the history built so far and verify the append-only
     invariant: every previously serialized item must be byte-identical.

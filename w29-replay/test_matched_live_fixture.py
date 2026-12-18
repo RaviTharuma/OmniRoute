@@ -10,6 +10,28 @@ replay = importlib.import_module('pre-ingestion')
 
 
 class MatchedFixtureTest(unittest.TestCase):
+    def test_explain_turn_four_using_only_independent_redacted_evidence(self):
+        from replay_harness import diagnose_turn
+
+        answers = replay.expected_answers('matched')[:4]
+        raw = list(replay.build_requests('matched', 'raw'))[3]
+        filtered = list(replay.build_requests('matched', 'filtered'))[3]
+        dropped = copy.deepcopy(filtered)
+        dropped.remove([item for item in dropped if item['role'] == 'tool'][1])
+        for case, exact, answer_matches_expected, received, expected in (
+            ('raw control', True, True, raw, ('exact', None)),
+            ('filtered control', True, True, filtered, ('exact', None)),
+            ('false negative', False, True, filtered, ('scorer_error', None)),
+            ('false positive', True, False, filtered, ('scorer_error', None)),
+            ('dropped middle result', False, False, dropped, ('missing_context', 2)),
+            ('wrong answer', False, False, filtered, ('wrong_answer_intact_context', None)),
+            ('historical receipt', False, None, None, ('unknown', 'answer_matches_expected')),
+            ('answer only', False, False, None, ('unknown', 'received_structure')),
+        ):
+            with self.subTest(case=case):
+                structure = replay.count_structure(received, answers) if received else None
+                self.assertEqual(diagnose_turn(exact, answer_matches_expected, structure), expected)
+
     def test_turn_four_checks_ordered_result_identity_not_just_count(self):
         answers = replay.expected_answers('matched')[:4]
         for mode in ('raw', 'filtered'):
