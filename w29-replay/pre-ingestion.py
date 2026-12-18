@@ -26,6 +26,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def expected_answers(seed):
+    rng = random.Random(f'{seed}:results')
+    return [f'W29-CHECK-{rng.randbytes(8).hex()}' for _ in range(8)]
+
+
 def build_requests(seed, mode):
     rng = random.Random(seed)
     fixture = '\n'.join(rng.randbytes(32).hex() for _ in range(180))
@@ -33,8 +38,7 @@ def build_requests(seed, mode):
         'Return just the code in the final RESULT line of the last tool response. '
         'Do not call tools or explain. Synthetic reference:\n' + fixture)}]
     previous = []
-    for turn in range(1, 9):
-        expected = f'W29-CHECK-{turn}'
+    for turn, expected in enumerate(expected_answers(seed), 1):
         stdout = subprocess.check_output(['seq', '1', '250'], text=True)
         stdout = ''.join(f'progress row {row}\n' for row in stdout.splitlines())
         result = f'RESULT {expected}'
@@ -76,8 +80,7 @@ def main():
     for mode in modes:
         session = uuid.uuid4().hex
         exact_counts[mode] = 0
-        for turn, history in enumerate(arms[mode], 1):
-            expected = f'W29-CHECK-{turn}'
+        for turn, (history, expected) in enumerate(zip(arms[mode], expected_answers(seed)), 1):
             payload = json.dumps(dict(model=model, messages=history, tools=[tool], tool_choice='none',
                                       prompt_cache_key=session, max_tokens=128)).encode()
             request = urllib.request.Request(base.rstrip('/') + '/chat/completions', payload, {
