@@ -1,0 +1,15 @@
+{
+  "expected": {"request": "synthetic-1", "route": "route-a", "model": "model-a", "account": "account-a", "prefix_hash": "prefix-a"},
+  "cases": [
+    {"name": "native absent", "native": {}, "normalized": 90, "result": "unknown", "credited": 0},
+    {"name": "native zero", "native": {"cached_tokens": 0}, "normalized": 0, "result": "miss", "credited": 0},
+    {"name": "native zero disagrees", "native": {"cached_tokens": 0}, "normalized": 90, "result": "conflict", "credited": 0},
+    {"name": "positive counts disagree", "native": {"cached_tokens": 80}, "normalized": 90, "result": "conflict", "credited": 0},
+    {"name": "route differs despite equal counts", "native": {"cached_tokens": 90, "route": "route-b"}, "normalized": 90, "result": "mismatch", "credited": 0},
+    {"name": "request differs despite equal counts", "native": {"cached_tokens": 90, "request": "synthetic-2"}, "normalized": 90, "result": "mismatch", "credited": 0},
+    {"name": "model differs despite equal counts", "native": {"cached_tokens": 90, "model": "model-b"}, "normalized": 90, "result": "mismatch", "credited": 0},
+    {"name": "account differs despite equal counts", "native": {"cached_tokens": 90, "account": "account-b"}, "normalized": 90, "result": "mismatch", "credited": 0},
+    {"name": "prefix differs despite matching attribution and valid counts", "native": {"cached_tokens": 90, "prefix_hash": "prefix-b"}, "normalized": 90, "result": "mismatch", "credited": 0},
+    {"name": "attributed positive control", "native": {"cached_tokens": 90}, "normalized": 90, "result": "hit", "credited": 90}
+  ]
+}
