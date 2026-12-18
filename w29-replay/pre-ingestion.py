@@ -10,6 +10,15 @@ import urllib.parse
 import urllib.request
 import uuid
 
+try:
+    # Shared replay assertion, factored out for the offline regression tests.
+    # Same directory import; falls back to a local copy when vendored alone.
+    from replay_harness import check_append_only
+except ImportError:  # pragma: no cover - standalone vendored copy
+    def check_append_only(built, frozen):
+        serialized = [json.dumps(entry, ensure_ascii=False) for entry in built]
+        return serialized, serialized[:len(frozen)] == frozen
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -44,8 +53,8 @@ def main():
                 'function': {'name': 'run_check', 'arguments': json.dumps({'turn': turn})}}]},
             {'role': 'tool', 'tool_call_id': call_id, 'content': (stdout if mode == 'raw' else '') + result},
         ])
-        serialized = [json.dumps(item, ensure_ascii=False) for item in history]
-        assert serialized[:len(previous)] == previous
+        serialized, prefix_ok = check_append_only(history, previous)
+        assert prefix_ok
         previous = serialized
         payload = json.dumps(dict(model=model, messages=history, tools=[tool], tool_choice='none',
                                   prompt_cache_key=session, max_tokens=128)).encode()
