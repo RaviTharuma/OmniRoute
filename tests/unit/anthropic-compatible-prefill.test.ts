@@ -203,12 +203,18 @@ function captureFetch() {
   return { bodies, restore: () => void (globalThis.fetch = original) };
 }
 
-async function sendThroughExecutor(flag: boolean | undefined, stream: boolean, messages: Msg[]) {
+// The default model accepts prefill, so the connection flag alone decides.
+async function sendThroughExecutor(
+  flag: boolean | undefined,
+  stream: boolean,
+  messages: Msg[],
+  model = "claude-sonnet-4-5"
+) {
   const { bodies, restore } = captureFetch();
-  const body = { model: "claude-sonnet-5-5", max_tokens: 16, messages };
+  const body = { model, max_tokens: 16, messages };
   try {
     await new DefaultExecutor("anthropic-compatible-prefilltest").execute({
-      model: "claude-sonnet-5-5",
+      model,
       body,
       stream,
       credentials: {
@@ -241,6 +247,15 @@ for (const stream of [false, true]) {
 test("executor: flag off → legitimate prefill forwarded unchanged", async () => {
   const { sent } = await sendThroughExecutor(undefined, false, [user("q"), assistantText("{")]);
   assert.equal((sent.messages as Msg[]).at(-1)?.role, "assistant");
+});
+
+test("executor: a Claude model that rejects prefill ends on the user turn without the flag", async () => {
+  const messages = [user("q"), assistantText("{")];
+  const { sent } = await sendThroughExecutor(undefined, false, messages, "claude-opus-5-6");
+  assert.deepEqual(
+    (sent.messages as Msg[]).map((m) => m.role),
+    ["user"]
+  );
 });
 
 test("executor: flag on keeps tool pairs and cache_control", async () => {

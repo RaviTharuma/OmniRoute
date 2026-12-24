@@ -1575,7 +1575,7 @@ export class BaseExecutor {
         {
           const tb = transformedBody as Record<string, unknown>;
           if (Array.isArray(tb?.input)) {
-            tb.input = stripTrailingAssistantInputForProvider(tb.input, this.provider);
+            tb.input = stripTrailingAssistantInputForProvider(tb.input, this.provider, model);
           }
           if (Array.isArray(tb?.messages)) {
             const fixed = fixToolPairs(tb.messages as Record<string, unknown>[]);

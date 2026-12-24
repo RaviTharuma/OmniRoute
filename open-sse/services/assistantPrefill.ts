@@ -5,8 +5,9 @@
  * whose last message is an `assistant` turn:
  *   400 "This model does not support assistant message prefill. The conversation must end
  *        with a user message."
- * Other relays accept prefill, so the strip is an explicit per-connection opt-in
- * (`providerSpecificData.requireUserLastMessage`), not a global rule.
+ * A Claude id known to reject prefill is handled on every provider by
+ * `stripTrailingAssistantForProvider`. For any other model a relay may accept prefill, so the
+ * strip is an explicit per-connection opt-in (`providerSpecificData.requireUserLastMessage`).
  *
  * Trade-off: dropping the trailing assistant turn hands the model back the last user turn,
  * so it may regenerate an answer the client already has. It is a compatibility shim for the

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { stripTrailingAssistantForProvider } from "../../open-sse/services/contextManager.ts";
+import {
+  stripTrailingAssistantForProvider,
+  stripTrailingAssistantInputForProvider,
+} from "../../open-sse/services/contextManager.ts";
 import { BedrockExecutor, openAIToBedrockConverse } from "../../open-sse/executors/bedrock.ts";
 import { VertexExecutor } from "../../open-sse/executors/vertex.ts";
 
@@ -94,6 +97,91 @@ test("vertex: a lone assistant message is kept, so the request never carries an 
     );
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+// An OpenAI-compatible relay that serves Claude (e.g. a `cpa/` node) forwards the same 400,
+// so the model id decides, whatever provider carries it.
+const CUSTOM_NODE = "openai-compatible-custom-node";
+
+test("any provider: a Claude 4.6+ model never receives a trailing assistant turn", () => {
+  for (const model of ["claude-opus-5-6", "cpa/claude-sonnet-5-6", "claude-haiku-5-5"]) {
+    assert.deepEqual(stripTrailingAssistantForProvider(history, CUSTOM_NODE, model), [history[0]]);
+  }
+});
+
+test("any provider: older Claude and non-Claude models keep their prefill", () => {
+  for (const model of ["claude-opus-4-5", "claude-3-7-sonnet-20250219", "gpt-5"]) {
+    assert.equal(stripTrailingAssistantForProvider(history, CUSTOM_NODE, model), history);
+  }
+});
+
+test("any provider: a trailing assistant with tool calls or a lone message is kept", () => {
+  const withToolCalls = [
+    history[0],
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "ls", arguments: "{}" } }],
+    },
+  ];
+  assert.equal(
+    stripTrailingAssistantForProvider(withToolCalls, CUSTOM_NODE, "claude-opus-5-6"),
+    withToolCalls
+  );
+  // A turn paused inside a server tool is resent as it is to continue it.
+  const paused = [
+    history[0],
+    { role: "assistant", content: [{ type: "server_tool_use", id: "srv_1", name: "web_search" }] },
+  ];
+  assert.equal(stripTrailingAssistantForProvider(paused, CUSTOM_NODE, "claude-opus-5-6"), paused);
+  const lone = [{ role: "assistant", content: "Blue" }];
+  assert.equal(stripTrailingAssistantForProvider(lone, CUSTOM_NODE, "claude-opus-5-6"), lone);
+});
+
+test("any provider: a Responses input ending on reasoning + assistant drops both for Claude 4.6+", () => {
+  const userItem = { role: "user", content: [{ type: "input_text", text: "Name a colour." }] };
+  const reasoning = { type: "reasoning", summary: [] };
+  const answer = {
+    type: "message",
+    role: "assistant",
+    content: [{ type: "output_text", text: "Blue" }],
+  };
+  const input = [userItem, reasoning, answer];
+  assert.deepEqual(
+    stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "claude-opus-5-6"),
+    [userItem]
+  );
+  assert.equal(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "claude-opus-4-5"), input);
+  assert.equal(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "gpt-5"), input);
+});
+
+test("any provider: every trailing assistant turn goes, and later instructions stay", () => {
+  const model = "claude-opus-5-6";
+  const [question, answer] = history;
+  const system = { role: "system", content: "Be brief." };
+  const developer = { type: "message", role: "developer", content: "Be brief." };
+  const reasoning = { type: "reasoning", summary: [] };
+  const call = { type: "function_call", call_id: "c1", name: "ls", arguments: "{}" };
+  const output = { type: "function_call_output", call_id: "c1", output: "a.txt" };
+
+  for (const [messages, expected] of [
+    [[question, answer, answer], [question]],
+    [[question, answer, system], [question, system]],
+    [[question, system], [question, system]],
+    [[system, answer], [system, answer]],
+  ]) {
+    assert.deepEqual(stripTrailingAssistantForProvider(messages, CUSTOM_NODE, model), expected);
+  }
+  for (const [input, expected] of [
+    [[question, answer, answer], [question]],
+    [[question, answer, developer], [question, developer]],
+    [[question, answer, reasoning], [question]],
+    [[question, reasoning, call, output, answer], [question, reasoning, call, output]],
+    [[question, reasoning, call], [question, reasoning, call]],
+    [[reasoning, answer], [reasoning, answer]],
+  ]) {
+    assert.deepEqual(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, model), expected);
   }
 });
 
