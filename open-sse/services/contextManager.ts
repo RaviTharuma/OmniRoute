@@ -1423,9 +1423,14 @@ export function stripTrailingAssistantOrphanToolUse(
  * on claude/claude-opus-5).
  */
 const PROVIDERS_REQUIRING_USER_LAST_MESSAGE = new Set(["mistral", "claude"]);
-// Vertex AI and Bedrock serve Claude too. They get the same strip, but only for the Claude ids
-// that reject prefill; their other models keep a trailing assistant turn.
-const HOSTS_OF_PREFILL_REJECTING_CLAUDE = new Set(["vertex", "bedrock"]);
+
+// Any other provider can serve Claude too (Vertex AI, Bedrock, gateways). The strip follows the
+// model there: only Claude ids that reject prefill lose a trailing assistant turn.
+function requiresUserLast(provider: string, model?: string | null): boolean {
+  return (
+    PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider) || claudeModelRejectsAssistantPrefill(model)
+  );
+}
 
 /**
  * Strip a trailing `assistant` message that contains ONLY plain text (no
@@ -1439,15 +1444,11 @@ export function stripTrailingAssistantForProvider(
   provider: string,
   model?: string | null
 ): Record<string, unknown>[] {
-  if (
-    !PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider) &&
-    !(HOSTS_OF_PREFILL_REJECTING_CLAUDE.has(provider) && claudeModelRejectsAssistantPrefill(model))
-  ) {
-    return messages;
-  }
+  if (!requiresUserLast(provider, model)) return messages;
   if (!Array.isArray(messages) || messages.length === 0) return messages;
-  // Vertex and Bedrock keep a lone turn: stripping it would send `messages: []`.
-  if (messages.length === 1 && HOSTS_OF_PREFILL_REJECTING_CLAUDE.has(provider)) return messages;
+  // A strip that follows the model keeps a lone turn: stripping it would send `messages: []`.
+  if (messages.length === 1 && !PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider))
+    return messages;
 
   const last = messages[messages.length - 1];
   if (!last || last.role !== "assistant") return messages;
@@ -1467,8 +1468,12 @@ export function stripTrailingAssistantForProvider(
  * The same rule for a Responses `input` array, where tool calls are items of their own: only a
  * trailing assistant message is dropped, with the reasoning items of that turn.
  */
-export function stripTrailingAssistantInputForProvider<T>(input: T, provider: string): T {
-  if (!PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider) || !Array.isArray(input)) return input;
+export function stripTrailingAssistantInputForProvider<T>(
+  input: T,
+  provider: string,
+  model?: string | null
+): T {
+  if (!requiresUserLast(provider, model) || !Array.isArray(input)) return input;
 
   const items = input as Record<string, unknown>[];
   const last = items[items.length - 1];
@@ -1477,5 +1482,6 @@ export function stripTrailingAssistantInputForProvider<T>(input: T, provider: st
 
   let end = items.length - 1;
   while (end > 0 && items[end - 1]?.type === "reasoning") end--;
+  if (end === 0 && !PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider)) return input;
   return items.slice(0, end) as T;
 }

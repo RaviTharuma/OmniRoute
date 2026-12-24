@@ -205,10 +205,10 @@ function captureFetch() {
 
 async function sendThroughExecutor(flag: boolean | undefined, stream: boolean, messages: Msg[]) {
   const { bodies, restore } = captureFetch();
-  const body = { model: "claude-sonnet-5-5", max_tokens: 16, messages };
+  const body = { model: "claude-sonnet-4-5", max_tokens: 16, messages };
   try {
     await new DefaultExecutor("anthropic-compatible-prefilltest").execute({
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-4-5",
       body,
       stream,
       credentials: {

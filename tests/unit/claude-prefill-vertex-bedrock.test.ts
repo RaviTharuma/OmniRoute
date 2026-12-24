@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { stripTrailingAssistantForProvider } from "../../open-sse/services/contextManager.ts";
+import {
+  stripTrailingAssistantForProvider,
+  stripTrailingAssistantInputForProvider,
+} from "../../open-sse/services/contextManager.ts";
 import { BedrockExecutor, openAIToBedrockConverse } from "../../open-sse/executors/bedrock.ts";
+import { DefaultExecutor } from "../../open-sse/executors/default.ts";
 import { VertexExecutor } from "../../open-sse/executors/vertex.ts";
 
 // Claude 4.6 and later (and every 5.x model) answer 400 "This model does not support
@@ -25,6 +29,9 @@ const REJECT: Array<[string, string]> = [
   ["bedrock", "us.anthropic.claude-sonnet-4-6-v1:0"],
   ["bedrock", "global.anthropic.claude-opus-5-5-v1:0"],
   ["bedrock", "anthropic.claude-haiku-5-5"],
+  ["openai-compatible-gateway", "claude-opus-5-6"],
+  ["anthropic-compatible-gateway", "claude-sonnet-5-6"],
+  ["openrouter", "anthropic/claude-opus-4.6"],
 ];
 
 const ACCEPT: Array<[string, string]> = [
@@ -38,6 +45,9 @@ const ACCEPT: Array<[string, string]> = [
   ["bedrock", "anthropic.claude-3-7-sonnet-20250219-v1:0"],
   ["bedrock", "us.meta.llama4-maverick-17b-instruct-v1:0"],
   ["bedrock", "amazon.nova-pro-v1:0"],
+  ["openai-compatible-gateway", "claude-haiku-4-5-20251001"],
+  ["openai-compatible-gateway", "gemini-3.5-flash"],
+  ["openrouter", "deepseek/deepseek-v3.2"],
 ];
 
 for (const [provider, model] of REJECT) {
@@ -218,4 +228,55 @@ test("bedrock: the only message is never removed", () => {
     messages: [{ role: "assistant", content: "Blue" }],
   });
   assert.equal(payload.messages.length, 1);
+});
+
+test("Responses input: a trailing assistant item is dropped for any host of a prefill-rejecting Claude", () => {
+  const user = { type: "message", role: "user", content: "Name a colour." };
+  const input = [
+    user,
+    { type: "reasoning", summary: [] },
+    { type: "message", role: "assistant", content: "Blue" },
+  ];
+  const strip = (model: string) =>
+    stripTrailingAssistantInputForProvider(input, "openai-compatible-gateway", model);
+  assert.deepEqual(strip("claude-opus-5-6"), [user]);
+  assert.equal(strip("claude-haiku-4-5"), input);
+  assert.equal(strip("gemini-3.5-flash"), input);
+
+  const lone = [{ type: "message", role: "assistant", content: "Blue" }];
+  assert.equal(
+    stripTrailingAssistantInputForProvider(lone, "openai-compatible-gateway", "claude-opus-5-6"),
+    lone,
+    "the only item must be sent, not an empty input"
+  );
+});
+
+test("openai-compatible gateway: chat requests for Claude 5.x are sent ending on user", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: string, options?: { body?: string }) => {
+    sent.push(JSON.parse(String(options?.body || "{}")));
+    return new Response(JSON.stringify({ choices: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    const provider = "openai-compatible-chat-gateway";
+    for (const model of ["claude-opus-5-6", "claude-haiku-4-5-20251001"]) {
+      await new DefaultExecutor(provider).execute({
+        model,
+        body: { model, max_tokens: 64, messages: history },
+        stream: false,
+        credentials: {
+          apiKey: "synthetic-test-key",
+          providerSpecificData: { baseUrl: "https://gateway.example/v1" },
+        },
+      } as never);
+    }
+    const roles = sent.map((b) => (b.messages as Array<{ role: string }>).map((m) => m.role));
+    assert.deepEqual(roles, [["user"], ["user", "assistant"]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
