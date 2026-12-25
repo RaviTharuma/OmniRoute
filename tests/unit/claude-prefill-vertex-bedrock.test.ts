@@ -7,16 +7,24 @@ import {
 } from "../../open-sse/services/contextManager.ts";
 import { BedrockExecutor, openAIToBedrockConverse } from "../../open-sse/executors/bedrock.ts";
 import { VertexExecutor } from "../../open-sse/executors/vertex.ts";
+import { CONTINUE_ANSWER_TEXT } from "../../open-sse/services/claudeAnswerContinuation.ts";
 
 // Claude 4.6 and later (and every 5.x model) answer 400 "This model does not support
 // assistant message prefill" to a request whose last turn is `assistant`. The native API,
-// Vertex AI and Bedrock all behave the same. Older Claude models and the other models these
-// two hosts serve still accept a trailing assistant turn.
+// Vertex AI and Bedrock all behave the same: the partial answer is kept and one user turn
+// follows it. Older Claude models and the other models these two hosts serve still accept a
+// trailing assistant turn.
 
 const history = [
   { role: "user", content: "Name a colour." },
   { role: "assistant", content: "Blue" },
 ];
+const continueTurn = { role: "user", content: CONTINUE_ANSWER_TEXT };
+const continueInput = {
+  type: "message",
+  role: "user",
+  content: [{ type: "input_text", text: CONTINUE_ANSWER_TEXT }],
+};
 
 const REJECT: Array<[string, string]> = [
   ["vertex", "claude-opus-4-8"],
@@ -44,8 +52,11 @@ const ACCEPT: Array<[string, string]> = [
 ];
 
 for (const [provider, model] of REJECT) {
-  test(`${provider}/${model}: a trailing assistant turn is dropped`, () => {
-    assert.deepEqual(stripTrailingAssistantForProvider(history, provider, model), [history[0]]);
+  test(`${provider}/${model}: a trailing assistant turn is kept and a user turn follows`, () => {
+    assert.deepEqual(stripTrailingAssistantForProvider(history, provider, model), [
+      ...history,
+      continueTurn,
+    ]);
   });
 }
 
@@ -55,9 +66,12 @@ for (const [provider, model] of ACCEPT) {
   });
 }
 
-test("vertex: a lone assistant message is kept, so the request never carries an empty messages array", async () => {
+test("vertex: a lone assistant message is kept and a user turn follows it", async () => {
   const lone = [{ role: "assistant", content: "Blue" }];
-  assert.equal(stripTrailingAssistantForProvider(lone, "vertex", "claude-opus-4-8"), lone);
+  assert.deepEqual(stripTrailingAssistantForProvider(lone, "vertex", "claude-opus-4-8"), [
+    ...lone,
+    continueTurn,
+  ]);
 
   const sent: Array<{ body: Record<string, unknown> }> = [];
   const originalFetch = globalThis.fetch;
@@ -92,8 +106,8 @@ test("vertex: a lone assistant message is kept, so the request never carries an 
     const messages = sent[0].body.messages as Array<{ role: string }>;
     assert.deepEqual(
       messages.map((m) => m.role),
-      ["assistant"],
-      "the only message must be sent, not an empty array"
+      ["assistant", "user"],
+      "the only message must be sent, followed by a user turn"
     );
   } finally {
     globalThis.fetch = originalFetch;
@@ -106,7 +120,10 @@ const CUSTOM_NODE = "openai-compatible-custom-node";
 
 test("any provider: a Claude 4.6+ model never receives a trailing assistant turn", () => {
   for (const model of ["claude-opus-5-6", "cpa/claude-sonnet-5-6", "claude-haiku-5-5"]) {
-    assert.deepEqual(stripTrailingAssistantForProvider(history, CUSTOM_NODE, model), [history[0]]);
+    assert.deepEqual(stripTrailingAssistantForProvider(history, CUSTOM_NODE, model), [
+      ...history,
+      continueTurn,
+    ]);
   }
 });
 
@@ -116,7 +133,7 @@ test("any provider: older Claude and non-Claude models keep their prefill", () =
   }
 });
 
-test("any provider: a trailing assistant with tool calls or a lone message is kept", () => {
+test("any provider: a trailing assistant with tool calls or a paused server tool is kept", () => {
   const withToolCalls = [
     history[0],
     {
@@ -135,11 +152,9 @@ test("any provider: a trailing assistant with tool calls or a lone message is ke
     { role: "assistant", content: [{ type: "server_tool_use", id: "srv_1", name: "web_search" }] },
   ];
   assert.equal(stripTrailingAssistantForProvider(paused, CUSTOM_NODE, "claude-opus-5-6"), paused);
-  const lone = [{ role: "assistant", content: "Blue" }];
-  assert.equal(stripTrailingAssistantForProvider(lone, CUSTOM_NODE, "claude-opus-5-6"), lone);
 });
 
-test("any provider: a Responses input ending on reasoning + assistant drops both for Claude 4.6+", () => {
+test("any provider: a Responses input ending on reasoning + assistant keeps both for Claude 4.6+", () => {
   const userItem = { role: "user", content: [{ type: "input_text", text: "Name a colour." }] };
   const reasoning = { type: "reasoning", summary: [] };
   const answer = {
@@ -148,15 +163,18 @@ test("any provider: a Responses input ending on reasoning + assistant drops both
     content: [{ type: "output_text", text: "Blue" }],
   };
   const input = [userItem, reasoning, answer];
-  assert.deepEqual(
-    stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "claude-opus-5-6"),
-    [userItem]
+  assert.deepEqual(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "claude-opus-5-6"), [
+    ...input,
+    continueInput,
+  ]);
+  assert.equal(
+    stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "claude-opus-4-5"),
+    input
   );
-  assert.equal(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "claude-opus-4-5"), input);
   assert.equal(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, "gpt-5"), input);
 });
 
-test("any provider: every trailing assistant turn goes, and later instructions stay", () => {
+test("any provider: every trailing answer stays, later instructions stay, a user turn ends it", () => {
   const model = "claude-opus-5-6";
   const [question, answer] = history;
   const system = { role: "system", content: "Be brief." };
@@ -166,20 +184,50 @@ test("any provider: every trailing assistant turn goes, and later instructions s
   const output = { type: "function_call_output", call_id: "c1", output: "a.txt" };
 
   for (const [messages, expected] of [
-    [[question, answer, answer], [question]],
-    [[question, answer, system], [question, system]],
-    [[question, system], [question, system]],
-    [[system, answer], [system, answer]],
+    [
+      [question, answer, answer],
+      [question, answer, answer, continueTurn],
+    ],
+    [
+      [question, answer, system],
+      [question, answer, system, continueTurn],
+    ],
+    [
+      [question, system],
+      [question, system],
+    ],
+    [
+      [system, answer],
+      [system, answer, continueTurn],
+    ],
   ]) {
     assert.deepEqual(stripTrailingAssistantForProvider(messages, CUSTOM_NODE, model), expected);
   }
   for (const [input, expected] of [
-    [[question, answer, answer], [question]],
-    [[question, answer, developer], [question, developer]],
-    [[question, answer, reasoning], [question]],
-    [[question, reasoning, call, output, answer], [question, reasoning, call, output]],
-    [[question, reasoning, call], [question, reasoning, call]],
-    [[reasoning, answer], [reasoning, answer]],
+    [
+      [question, answer, answer],
+      [question, answer, answer, continueInput],
+    ],
+    [
+      [question, answer, developer],
+      [question, answer, developer, continueInput],
+    ],
+    [
+      [question, answer, reasoning],
+      [question, answer, continueInput],
+    ],
+    [
+      [question, reasoning, call, output, answer],
+      [question, reasoning, call, output, answer, continueInput],
+    ],
+    [
+      [question, reasoning, call],
+      [question, reasoning, call],
+    ],
+    [
+      [reasoning, answer],
+      [reasoning, answer, continueInput],
+    ],
   ]) {
     assert.deepEqual(stripTrailingAssistantInputForProvider(input, CUSTOM_NODE, model), expected);
   }
@@ -230,8 +278,8 @@ test("vertex: a Claude Messages request ending on assistant is sent ending on us
     const messages = sent[0].body.messages as Array<{ role: string }>;
     assert.deepEqual(
       messages.map((m) => m.role),
-      ["user"],
-      "claude-opus-4-8 on Vertex must not receive a trailing assistant turn"
+      ["user", "assistant", "user"],
+      "claude-opus-4-8 on Vertex keeps the answer and ends on a user turn"
     );
 
     await run("claude-sonnet-4-5");
@@ -283,7 +331,11 @@ test("bedrock: a Claude 4.6+ Converse request never ends on an assistant turn", 
 
   const roles = (i: number) =>
     (sent[i].input.messages as Array<{ role: string }>).map((m) => m.role);
-  assert.deepEqual(roles(0), ["user"], "Claude Opus 4.8 must not receive a prefill");
+  assert.deepEqual(
+    roles(0),
+    ["user", "assistant", "user"],
+    "Claude Opus 4.8 keeps the answer and ends on a user turn"
+  );
   assert.deepEqual(roles(1), ["user", "assistant"], "Claude Sonnet 4.5 keeps its prefill");
 });
 
@@ -305,5 +357,8 @@ test("bedrock: the only message is never removed", () => {
   const payload = openAIToBedrockConverse("anthropic.claude-opus-4-8", {
     messages: [{ role: "assistant", content: "Blue" }],
   });
-  assert.equal(payload.messages.length, 1);
+  assert.deepEqual(
+    payload.messages.map((m) => m.role),
+    ["assistant", "user"]
+  );
 });
