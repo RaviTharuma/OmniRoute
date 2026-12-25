@@ -22,6 +22,8 @@ test.after(() => {
 });
 
 // Drive the real executor for `provider` and return the last message that reaches the relay.
+// Claude 4.5 still accepts a prefill, so its assistant turn stays the last one; Claude 4.6+
+// gets a user turn after the answer instead (tests/unit/claude-prefill-keep-answer.test.ts).
 async function sentLastMessage(provider: string, last: Record<string, unknown>) {
   const bodies: Array<Record<string, unknown>> = [];
   const originalFetch = globalThis.fetch;
@@ -31,9 +33,9 @@ async function sentLastMessage(provider: string, last: Record<string, unknown>) 
   }) as typeof globalThis.fetch;
   try {
     await new DefaultExecutor(provider).execute({
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-4-5",
       body: {
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-4-5",
         max_tokens: 16,
         messages: [{ role: "user", content: [{ type: "text", text: "q" }] }, last],
       },

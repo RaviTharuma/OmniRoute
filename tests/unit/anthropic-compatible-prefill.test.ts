@@ -24,6 +24,8 @@ const core = await import("../../src/lib/db/core.ts");
 const { DefaultExecutor } = await import("../../open-sse/executors/default.ts");
 const { stripTrailingAssistantTurns, requiresUserLastMessage, isAssistantPrefillUnsupported400 } =
   await import("../../open-sse/services/assistantPrefill.ts");
+const { stripTrailingAssistantForProvider } =
+  await import("../../open-sse/services/contextManager.ts");
 const { isModelScoped400 } = await import("../../open-sse/services/modelAccessDenied.ts");
 const {
   isProviderModelUnsupported400,
@@ -249,13 +251,26 @@ test("executor: flag off → legitimate prefill forwarded unchanged", async () =
   assert.equal((sent.messages as Msg[]).at(-1)?.role, "assistant");
 });
 
-test("executor: a Claude model that rejects prefill ends on the user turn without the flag", async () => {
+test("executor: a Claude model that rejects prefill keeps the answer and ends on a user turn without the flag", async () => {
   const messages = [user("q"), assistantText("{")];
   const { sent } = await sendThroughExecutor(undefined, false, messages, "claude-opus-5-6");
+  const sentMsgs = sent.messages as Msg[];
   assert.deepEqual(
-    (sent.messages as Msg[]).map((m) => m.role),
-    ["user"]
+    sentMsgs.map((m) => m.role),
+    ["user", "assistant", "user"]
   );
+  assert.deepEqual(sentMsgs[1].content, [{ type: "text", text: "{" }]);
+});
+
+test("executor: flag on with a Claude 4.6+ model still keeps the answer", async () => {
+  const messages = [user("q"), assistantText("partial")];
+  const { sent } = await sendThroughExecutor(true, false, messages, "claude-opus-5-6");
+  const sentMsgs = sent.messages as Msg[];
+  assert.deepEqual(
+    sentMsgs.map((m) => m.role),
+    ["user", "assistant", "user"]
+  );
+  assert.deepEqual(sentMsgs[1].content, [{ type: "text", text: "partial" }]);
 });
 
 test("executor: flag on keeps tool pairs and cache_control", async () => {
@@ -382,3 +397,14 @@ for (const [label, errorBody] of [
     assert.equal(tried.length, 1);
   });
 }
+
+test("requireUserLastMessage finds nothing to drop after the kept answer's user turn", () => {
+  const once = stripTrailingAssistantForProvider(
+    [user("q"), assistantText("partial")],
+    "anthropic-compatible-prefilltest",
+    "claude-opus-5-6"
+  );
+  const result = stripTrailingAssistantTurns(once);
+  assert.equal(result.removedTurns, 0);
+  assert.equal(result.messages, once);
+});

@@ -6,12 +6,15 @@
  *   400 "This model does not support assistant message prefill. The conversation must end
  *        with a user message."
  * A Claude id known to reject prefill is handled on every provider by
- * `stripTrailingAssistantForProvider`. For any other model a relay may accept prefill, so the
+ * `stripTrailingAssistantForProvider`: the partial answer is kept and one user turn follows
+ * (`claudeAnswerContinuation.ts`). For any other model a relay may accept prefill, so the
  * strip is an explicit per-connection opt-in (`providerSpecificData.requireUserLastMessage`).
  *
- * Trade-off: dropping the trailing assistant turn hands the model back the last user turn,
- * so it may regenerate an answer the client already has. It is a compatibility shim for the
- * prefill ban, not a recovery of whatever the client meant by that trailing turn.
+ * Trade-off of the opt-in strip below: dropping the trailing assistant turn hands the model back
+ * the last user turn, so it may regenerate an answer the client already has. It is a
+ * compatibility shim for the prefill ban, not a recovery of whatever the client meant by that
+ * trailing turn. For a Claude id that rejects prefill the answer is already kept and the
+ * conversation already ends on a user turn, so this strip finds nothing to drop.
  */
 
 import { stripTrailingAssistantOrphanToolUse } from "./contextManager.ts";

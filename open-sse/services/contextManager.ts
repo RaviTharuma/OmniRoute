@@ -12,6 +12,11 @@ import {
 } from "../../src/lib/modelCapabilities.ts";
 import { parseModel } from "./model.ts";
 import { claudeModelRejectsAssistantPrefill } from "./assistantPrefillError.ts";
+import {
+  continueInputMessage,
+  continueMessage,
+  keepTrailingAnswer,
+} from "./claudeAnswerContinuation.ts";
 import { isRegistryPassthroughProvider } from "./passthroughRegistry.ts";
 import { encodedStringLength, jsonLength } from "../utils/jsonSize.ts";
 
@@ -1424,46 +1429,12 @@ export function stripTrailingAssistantOrphanToolUse(
  */
 const PROVIDERS_REQUIRING_USER_LAST_MESSAGE = new Set(["mistral", "claude"]);
 
-type ConversationItem = Record<string, unknown> | null | undefined;
-
-const isInstruction = (item: ConversationItem) =>
-  item?.role === "system" || item?.role === "developer";
-
-/** An assistant message without a tool call; a paused server tool turn is a valid last turn. */
-function isPlainAssistantMessage(item: ConversationItem): boolean {
-  if (item?.role !== "assistant" || (item.type !== undefined && item.type !== "message")) {
-    return false;
-  }
-  if (Array.isArray(item.tool_calls) && item.tool_calls.length > 0) return false;
-  return !(
-    Array.isArray(item.content) &&
-    (item.content as ConversationItem[]).some((b) => /(^|_)tool_use$/.test(String(b?.type)))
-  );
-}
-
-/**
- * Drop the assistant turns that end a conversation, with their Responses reasoning items.
- * System and developer items among them stay: Claude takes those out of the turn order, so an
- * assistant turn in front of them is still the last one. Without an earlier turn to end on, the
- * conversation is returned unchanged.
- */
-function dropTrailingAssistantTurns(items: Record<string, unknown>[]): Record<string, unknown>[] {
-  let start = items.length;
-  while (start > 0) {
-    const item = items[start - 1];
-    if (!isInstruction(item) && item?.type !== "reasoning" && !isPlainAssistantMessage(item)) break;
-    start--;
-  }
-  const tail = items.slice(start);
-  if (start === 0 || !tail.some(isPlainAssistantMessage)) return items;
-  return [...items.slice(0, start), ...tail.filter(isInstruction)];
-}
-
 /**
  * Strip a trailing `assistant` message that contains ONLY plain text (no
- * `tool_use` / `tool_calls`) for providers that mandate user-last format. On
- * any other provider the model decides: a Claude id that rejects prefill does
- * so behind every host and relay, other models keep a trailing assistant turn.
+ * `tool_use` / `tool_calls`) for providers that mandate user-last format. A
+ * Claude id that rejects prefill does so behind every host and relay: there the
+ * partial answer is kept and one user turn is appended (`keepTrailingAnswer`).
+ * Other models on other providers keep a trailing assistant turn.
  *
  * Call this AFTER `stripTrailingAssistantOrphanToolUse` on the upstream-send
  * path so `tool_use` orphans are already removed before this check runs.
@@ -1474,11 +1445,10 @@ export function stripTrailingAssistantForProvider(
   model?: string | null
 ): Record<string, unknown>[] {
   if (!Array.isArray(messages) || messages.length === 0) return messages;
-  if (!PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider)) {
-    return claudeModelRejectsAssistantPrefill(model)
-      ? dropTrailingAssistantTurns(messages)
-      : messages;
+  if (claudeModelRejectsAssistantPrefill(model)) {
+    return keepTrailingAnswer(messages, continueMessage);
   }
+  if (!PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider)) return messages;
 
   const last = messages[messages.length - 1];
   if (!last || last.role !== "assistant") return messages;
@@ -1504,11 +1474,10 @@ export function stripTrailingAssistantInputForProvider<T>(
   model?: string | null
 ): T {
   if (!Array.isArray(input)) return input;
-  if (!PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider)) {
-    return claudeModelRejectsAssistantPrefill(model)
-      ? (dropTrailingAssistantTurns(input) as T)
-      : input;
+  if (claudeModelRejectsAssistantPrefill(model)) {
+    return keepTrailingAnswer(input as Record<string, unknown>[], continueInputMessage) as T;
   }
+  if (!PROVIDERS_REQUIRING_USER_LAST_MESSAGE.has(provider)) return input;
 
   const items = input as Record<string, unknown>[];
   const last = items[items.length - 1];
