@@ -13,34 +13,28 @@ Durable root-cause fix for aidev-n1tz (P1, OPEN): a per-account ToS ban relayed 
 - classification itself (`classifyProviderError`, `isAccountDeactivated`) is correct and must stay — the ToS-ban body classifies ACCOUNT_DEACTIVATED; what was wrong was scoping that verdict to the connection instead of the offending account/model.
 - compatible-provider connections are dynamic IDs matching `openai-compatible-chat-* | responses-* | anthropic-compatible-* | anthropic-compatible-cc-*` (`src/shared/utils/compatibleProviderId.ts` `isCompatibleProviderConnectionId`). A dynamic compatible-provider id is categorized `apikey` by `getRuntimeProviderProfile` → `profile.baseCooldownMs` = `PROVIDER_PROFILES.apikey.transientCooldown` = 3s — must NOT be used as the ban-model cooldown base (re-probes every 3s); `COOLDOWN_MS.rateLimit` (2min) is explicit.
 
+## Discoveries (narrowing)
+
+- **ID pattern alone is NOT a safe gate.** Probing the narrowed fix at a direct single-account compatible endpoint whose own account was deactivated showed `is_active=true` stayed — an intentional ban was being suppressed because every compatible-provider ID shape matched. A compatible-provider id pattern alone cannot distinguish a multiplexed proxy from a direct endpoint.
+- **Opt-in flag required:** scoping applies only when `providerSpecificData.multiAccountProxy === true` on the connection; an unflagged direct compatible endpoint keeps whole-connection deactivation (intentional upstream bans preserved). No such marker existed anywhere in the repo — it's a new operator opt-in on the connection.
+
 ## Accomplished
 
-- [OK] `src/sse/services/auth.ts`: `markAccountUnavailable` early branch — `ACCOUNT_DEACTIVATED` on a compatible-provider connection → record-only lastErrorType account_deactivated + model-scoped lockout (`recordModelLockoutFailure`, base cooldown `COOLDOWN_MS.rateLimit`, capped by `maxCooldownMs`); connection stays active; genuine proxy-wide 401 (UNAUTHORIZED) still → terminal "expired".
-- [OK] `open-sse/handlers/chatCore/accountDeactivatedFailure.ts` (new leaf, mirrors `requestRejectedFailure.ts`): `handleProxyRelayedAccountDeactivated()` record-only + model lockout; `isMultiAccountProxyProvider()` gate used by chatCore ACCOUNT_DEACTIVATED branch.
-- [OK] `tests/unit/compatible-provider-per-account-ban.test.ts` (new): 4 tests — classifier pin (ToS-ban 403 still ACCOUNT_DEACTIVATED), per-account ban does not deactivate connection (incl. cooldown == rateLimit proof ~2min), proxy-wide 401 still terminal "expired", chatCore leaf keeps connection active / locks only failing model / sibling model routable.
-- [OK] Red/green against exact base: base fails test 2 (connection deactivated), fixed passes 4/4.
+- [OK] Narrowed fix committed at `e8eef1d04d` and pushed to PR #5 head:
+  - `src/sse/services/auth.ts`: `markAccountUnavailable` early branch — `ACCOUNT_DEACTIVATED` on an operator-flagged multi-account proxy connection → record-only lastErrorType account_deactivated + model-scoped lockout (`recordModelLockoutFailure`, base cooldown `COOLDOWN_MS.rateLimit`, capped by `maxCooldownMs`); connection stays active; genuine proxy-wide 401 (UNAUTHORIZED) still → terminal "expired"; direct unflagged compatible endpoint → terminal banned.
+  - `open-sse/handlers/chatCore/accountDeactivatedFailure.ts` (new leaf, mirrors `requestRejectedFailure.ts`): `handleProxyRelayedAccountDeactivated()` record-only + model lockout; `isMultiAccountProxyConnection()` gate used by chatCore ACCOUNT_DEACTIVATED branch.
+  - `src/shared/utils/compatibleProviderId.ts`: new `isMultiAccountProxyConnection(provider, providerSpecificData)` — requires BOTH dynamic compatible-provider ID shape AND `providerSpecificData.multiAccountProxy === true`.
+  - `tests/unit/compatible-provider-per-account-ban.test.ts` (new): 5 tests — classifier pin (ToS-ban 403 still ACCOUNT_DEACTIVATED), flagged proxy per-account ban does not deactivate (incl. cooldown == rateLimit proof ~2min), direct unflagged endpoint still deactivates (intentional ban preserved), proxy-wide 401 still terminal "expired", chatCore leaf keeps connection active / locks only failing model / sibling model routable. **All 5 pass.**
+- [OK] Red/green against exact base: base whole-connection deactivates for the flagged proxy (negative control at `55ccad495c` confirmed, isolated worktree removed), fixed passes 5/5 for the flagged proxy AND correctly deactivates the direct endpoint.
 - [OK] Pinned suites 86/86 pass (auth-ollama-cloud-per-model-403-3027 incl. whole-key-403-still-terminal regression, auto-disable-banned, sse-auth, provider-test-account-deactivated, probe-production-path).
-- [OK] `typecheck:core` exit 0; `lint` exit 0.
+- [OK] `typecheck:core` exit 0; `lint` exit 0; pre-commit gates green; commit `e8eef1d04d` pushed to `fix/per-account-ban-isolation` → PR #5 head.
 
-## CI head-causation finding (run 51873160170 on head 8dec44b4d8)
+## PENDING
 
-Four CI steps red; none head-caused — base 55ccad495c is byte-identical to head on every input these gates consume:
-
-- **Docs Sync (Strict) 160375964667** — i18n drift on 14 pre-existing sources (CLAUDE.md, README.md, docs/*.md). None are files in this diff. `git diff 55ccad495c HEAD -- docs/ CLAUDE.md README.md` = empty → pre-existing base drift.
-- **Lint / npm run audit:deps 160375964632** — `npm audit --audit-level=critical` reports advisories in lockfile deps (@azure/msal-node, @hono/node-server, @openai/codex-security, @opencode-ai/sdk, minimatch, axios, …). `git diff 55ccad495c HEAD -- package.json package-lock.json` = empty → pre-existing base advisory state.
-- **Quality Gates (Extended) / OSV vuln-ratchet 160375964628** — `check:vuln-ratchet -- --ratchet`: 168 vulnerabilities > baseline 27 (OSV advisory DB drift). Lockfile unchanged → pre-existing on base.
-- **Unit Tests (2/8) 160375965033** — `tests/unit/perplexity-web-stream-error-boundary.test.ts` fails: "Perplexity stream failures preserve protocol semantics in an isolated full pipeline" with four stream-finalization subtests failing. **Deterministic pre-existing on base — NOT flaky.** Real A/B evidence (Hermes, isolated checkouts, Node 26.11.1, installed deps): base 55ccad495c **exit 1** and candidate 8dec44b4d8 **exit 1** with the **same four subtests** (thrown-failures prefix, partial-content preservation, same-packet prefix across readiness handoffs, delayed success hook). Candidate side independently reproduced in this worktree: exit 1, same four subtests (`node --import tsx/esm --test tests/unit/perplexity-web-stream-error-boundary.test.ts`). The fixture imports chatCore and this patch modifies chatCore — so "unrelated code" is NOT claimed; the identical base/candidate failure signature is the evidence this is not head-caused. An earlier session summary wrongly said "all unit test shards green" and labeled this "flaky" — both statements are corrected here.
-
-**Head-caused regressions: none.** No gate weakened. Docs/audit/vuln-ratchet inputs are byte-identical on base; the Perplexity boundary failure is A/B-identical on base and head.
-
-## Accomplished (delivery complete)
-
-- [OK] Commit `8dec44b4d8` on `fix/per-account-ban-isolation`, pushed to RaviTharuma/OmniRoute.
-- [OK] Fork PR #5 referencing aidev-n1tz: https://github.com/RaviTharuma/OmniRoute/pull/5 (head 8dec44b4d8, base main, OPEN; no force-push, no upstream PR).
-- [OK] Beads evidence comment posted to aidev-n1tz (changes, tests, PR link, not-verified items).
-- [OK] New regression tests 4/4 pass in CI run 51873160170 shard 6/8 (job 160375965128, success): classifier pin / per-account ban does not deactivate / chatCore model-scoped lockout / proxy-wide 401 still terminal.
-- [OK] Red/green vs exact base: base fails test 2, fixed passes 4/4. Pinned suites 86/86. typecheck:core exit 0; lint exit 0. Pre-commit gates green.
-- [OK] Scratch `_artifacts/` removed; worktree clean (only untracked .task-prompt.md remains).
+- [ ] Full `npm run test:unit` suite never observed green (exit 124 on two warmupScheduler Redis fixture workers since 2026-12-25 23:53 UTC — environmental, not head-caused; warmupScheduler tests ran GREEN in CI Unit Tests shard 8/8 on the exact head).
+- [ ] Beads evidence comment on aidev-n1tz: changes, tests run with exit codes, PR link, what was NOT verified.
+- [ ] Exact-head independent Opus review: all routes blocked from this seat (OpenRouter key limit, omniroute MCP scope, codex/CPA reconnect drops, child claude silent fallback detected twice, claude-opus 429 until ~04:02 UTC); the ~04:10 UTC probe returned PONG but the Opus review output was cut by a 429 mid-stream (reset ~1h40m) — re-attempt when quota returns.
+- [ ] CI head check on `e8eef1d04d` — previous head had 5 pre-existing red steps (i18n drift, npm audit advisories, vuln-ratchet 168>27, Perplexity boundary x2). Verify no NEW red step on the narrowed fix.
 
 ## Independent review (exact head 8dec44b4d8) — evidence and route blockers
 
