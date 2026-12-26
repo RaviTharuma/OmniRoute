@@ -166,6 +166,10 @@ import { updateProviderConnection, getProviderConnectionById } from "@/lib/db/pr
 
 import { connectionHasExtraKeys } from "../services/apiKeyRotator.ts";
 import { shouldKeepConnectionActiveOnRateLimit } from "./chatCore/rateLimitConnectionGuard.ts";
+import {
+  handleProxyRelayedAccountDeactivated,
+  isMultiAccountProxyConnection,
+} from "./chatCore/accountDeactivatedFailure.ts";
 import { recordKeyHealthStatus as recordKeyHealthStatusFor } from "./chatCore/keyHealth.ts";
 import { getSkillsModelIdForFormat } from "./chatCore/skillsFormat.ts";
 import { isSemaphoreCapacityError, getSafeErrorMetadata } from "./chatCore/streamErrorResult.ts";
@@ -272,6 +276,7 @@ import {
   recordCoreOwnedAntigravityQuotaState,
   shouldDeferAntigravityQuotaStateToCaller,
 } from "../services/accountFallback.ts";
+import { resolveModelLockoutSettings } from "@/lib/resilience/modelLockoutSettings";
 import { saveIdempotencyWithConfiguredWindow } from "@/lib/idempotencyLayer";
 
 import { computeRequestHash, shouldDeduplicate } from "../services/requestDedup.ts";
@@ -2733,7 +2738,34 @@ async function handleChatCoreInner({
             );
           }
         } else if (errorType === PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED) {
+          // aidev-n1tz: scope a relayed per-account ban to the failing model
+          // only when the operator has flagged the connection as a
+          // multi-account proxy (providerSpecificData.multiAccountProxy).
+          // A direct single-account compatible endpoint keeps whole-connection
+          // deactivation — intentional upstream bans are not bypassed.
           if (
+            isMultiAccountProxyConnection(
+              provider,
+              (credentials?.providerSpecificData as Record<string, unknown> | undefined)
+            )
+          ) {
+            const mlSettings = resolveModelLockoutSettings(await getCachedSettings());
+            await handleProxyRelayedAccountDeactivated({
+              connectionId: errorConnectionId,
+              provider: String(provider),
+              statusCode,
+              message: persistentMessage,
+              targetModel,
+              // providerProfile is null here: the explicit rateLimit baseCooldownMs passed
+              // to recordModelLockoutFailure takes precedence over profile.baseCooldownMs,
+              // so a profile lookup is unnecessary.
+              providerProfile: null,
+              maxCooldownMs: mlSettings.maxCooldownMs,
+            });
+            console.warn(
+              `[provider] Node ${errorConnectionId} upstream account deactivated for ${targetModel ?? "request"} (${statusCode}) -- multi-account proxy, model excluded, connection stays active`
+            );
+          } else if (
             connectionHasExtraKeys(
               errorConnectionId,
               (credentials?.providerSpecificData as Record<string, unknown> | undefined)
