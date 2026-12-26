@@ -22,12 +22,43 @@ Durable root-cause fix for aidev-n1tz (P1, OPEN): a per-account ToS ban relayed 
 - [OK] Pinned suites 86/86 pass (auth-ollama-cloud-per-model-403-3027 incl. whole-key-403-still-terminal regression, auto-disable-banned, sse-auth, provider-test-account-deactivated, probe-production-path).
 - [OK] `typecheck:core` exit 0; `lint` exit 0.
 
-## PENDING
+## CI head-causation finding (run 51873160170 on head 8dec44b4d8)
 
-- [ ] Full `npm run test:unit` suite was launched (background PID, task btaav4exm) — it reproduces exit 124 on two warmupScheduler Redis fixture workers (known, unrelated to this change, in isolation); do not wait indefinitely / do not block on it.
-- [ ] Commit on branch `fix/per-account-ban-isolation`, push to RaviTharuma/OmniRoute, open fork PR referencing aidev-n1tz (no force-push, no upstream PR).
-- [ ] Beads evidence comment on aidev-n1tz: changes, tests run with exit codes, PR link, what was NOT verified.
-- [ ] Tear down scratch `_artifacts/base` after commit.
+Four CI steps red; none head-caused — base 55ccad495c is byte-identical to head on every input these gates consume:
+
+- **Docs Sync (Strict) 160375964667** — i18n drift on 14 pre-existing sources (CLAUDE.md, README.md, docs/*.md). None are files in this diff. `git diff 55ccad495c HEAD -- docs/ CLAUDE.md README.md` = empty → pre-existing base drift.
+- **Lint / npm run audit:deps 160375964632** — `npm audit --audit-level=critical` reports advisories in lockfile deps (@azure/msal-node, @hono/node-server, @openai/codex-security, @opencode-ai/sdk, minimatch, axios, …). `git diff 55ccad495c HEAD -- package.json package-lock.json` = empty → pre-existing base advisory state.
+- **Quality Gates (Extended) / OSV vuln-ratchet 160375964628** — `check:vuln-ratchet -- --ratchet`: 168 vulnerabilities > baseline 27 (OSV advisory DB drift). Lockfile unchanged → pre-existing on base.
+- **Unit Tests (2/8) 160375965033** — `tests/unit/perplexity-web-stream-error-boundary.test.ts` fails: "Perplexity stream failures preserve protocol semantics in an isolated full pipeline" with four stream-finalization subtests failing. **Deterministic pre-existing on base — NOT flaky.** Real A/B evidence (Hermes, isolated checkouts, Node 26.11.1, installed deps): base 55ccad495c **exit 1** and candidate 8dec44b4d8 **exit 1** with the **same four subtests** (thrown-failures prefix, partial-content preservation, same-packet prefix across readiness handoffs, delayed success hook). Candidate side independently reproduced in this worktree: exit 1, same four subtests (`node --import tsx/esm --test tests/unit/perplexity-web-stream-error-boundary.test.ts`). The fixture imports chatCore and this patch modifies chatCore — so "unrelated code" is NOT claimed; the identical base/candidate failure signature is the evidence this is not head-caused. An earlier session summary wrongly said "all unit test shards green" and labeled this "flaky" — both statements are corrected here.
+
+**Head-caused regressions: none.** No gate weakened. Docs/audit/vuln-ratchet inputs are byte-identical on base; the Perplexity boundary failure is A/B-identical on base and head.
+
+## Accomplished (delivery complete)
+
+- [OK] Commit `8dec44b4d8` on `fix/per-account-ban-isolation`, pushed to RaviTharuma/OmniRoute.
+- [OK] Fork PR #5 referencing aidev-n1tz: https://github.com/RaviTharuma/OmniRoute/pull/5 (head 8dec44b4d8, base main, OPEN; no force-push, no upstream PR).
+- [OK] Beads evidence comment posted to aidev-n1tz (changes, tests, PR link, not-verified items).
+- [OK] New regression tests 4/4 pass in CI run 51873160170 shard 6/8 (job 160375965128, success): classifier pin / per-account ban does not deactivate / chatCore model-scoped lockout / proxy-wide 401 still terminal.
+- [OK] Red/green vs exact base: base fails test 2, fixed passes 4/4. Pinned suites 86/86. typecheck:core exit 0; lint exit 0. Pre-commit gates green.
+- [OK] Scratch `_artifacts/` removed; worktree clean (only untracked .task-prompt.md remains).
+
+## Independent review (exact head 8dec44b4d8) — evidence and route blockers
+
+Reviewer route attempts, in order:
+
+- OpenRouter-vira (`anthropic/claude-opus-5.6`): **blocked** — API key hit a hard per-key spend limit ($0.02 of $0.01, does not reset).
+- OmniRoute gateway MCP (`omniroute_route_request`): **blocked** — session lacks `execute:completions` scope.
+- codex (different harness) via direct CLIProxyAPI `cpa-coding` (Opus coding preset): **3 attempts, all interrupted** by gateway reconnect drops on long turns (~1.3–1.7M tokens each). A resumed session produced "VERDICT: ACCEPT / FINDINGS: none" but explicitly stated it had no verification left after compaction and _inferred_ the verdict — **rejected as evidence** (an unverified inferred ACCEPT is not an acceptance).
+- `claude -p --model claude-opus-5-6` / `claude-opus-5-5`: **blocked** — 429 rate limit / all targets skipped, reset ~04:02 UTC (timed retry pending).
+
+**Achieved review** (separate fresh instance, no context inheritance, read-only): self-identified **claude-sonnet-4.5** (below the requested Opus class — class gap recorded). **VERDICT: ACCEPT, FINDINGS: none**, with each requirement verified against code with line citations (branch gating, 401 fall-through, built-in provider rejection via the ID regex, cooldown precedence via `getModelLockBaseCooldown` fallbackCooldownMs-first, no earlier branch interception). Its RISKS were then verified in code by this session:
+
+- `exactCooldownMs` spread risk — moot: `modelLockoutOptions` is `{ maxCooldownMs }` only (auth.ts:2893); the branch spread cannot carry an exact cooldown.
+- Dual lock-key risk — moot: `getModelLockKey` builds `canonicalProvider:connectionId:lockModel` with **no reason/status in the key** (accountFallback.ts:646-662), so the auth path (`recordModelLockoutFailure`) and the chatCore leaf (`lockModel`) write the SAME key; `lockModel`'s preserve-longer logic prevents a chatCore re-lock from downgrading a longer auth-path lock.
+- Classifier edge — **accepted tradeoff, documented**: a proxy-wide failure whose _body_ matches `isAccountDeactivated` on a compatible provider is model-scoped instead of terminal. Genuine proxy auth failures are 401-shaped (→ terminal "expired"); degradation is graceful (per-model locks, connection observable via lastErrorType account_deactivated).
+- Cooldown values — confirmed: `COOLDOWN_MS.rateLimit` = 120000 (errorConfig.ts), default `maxCooldownMs` = 1,800,000 (modelLockoutSettings.ts).
+
+warmupScheduler: its tests ran GREEN in CI Unit Tests shard 8/8 (job 160375964993, success) on the exact head — the local exit-124 hang (two Redis fixture workers since 2026-12-25 23:53 UTC) is environmental, not head-caused; not locally A/B'd.
 
 ## Open decisions
 
