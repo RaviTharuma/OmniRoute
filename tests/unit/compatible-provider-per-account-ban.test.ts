@@ -10,17 +10,27 @@
  * cpa) to is_active=0 / test_status=banned, killing every cpa/* model although
  * the proxy's other accounts were fine.
  *
+ * Scoping is operator-opted-in: only a connection whose
+ * providerSpecificData.multiAccountProxy is true gets the per-account model
+ * scoping. A direct single-account compatible endpoint keeps the existing
+ * whole-connection deactivation — intentional upstream bans are not bypassed,
+ * and a direct endpoint whose own account is disabled IS a connection-level
+ * failure.
+ *
  * Layers pinned here:
  * 1. classifyProviderError() still yields ACCOUNT_DEACTIVATED for the ToS-ban
  *    body on a compatible provider (the branch must be REACHED, not skipped).
- * 2. markAccountUnavailable() scopes the failure to the failing model: the
- *    connection stays active (no terminal status, no cooldown, no
- *    auto-disable even with autoDisableBannedAccounts ON), the failing model
- *    is locked out, a sibling model stays routable.
- * 3. A genuine connection-level auth failure (proxy-wide 401 invalid key)
+ * 2. markAccountUnavailable() on a FLAGGED multi-account proxy connection
+ *    scopes the failure to the failing model: the connection stays active
+ *    (no terminal status, no cooldown, no auto-disable even with
+ *    autoDisableBannedAccounts ON), the failing model is locked out, a
+ *    sibling model stays routable, effective cooldown is rateLimit (~2min).
+ * 3. A direct compatible-provider connection WITHOUT the flag still
+ *    deactivates on ACCOUNT_DEACTIVATED (intentional ban preserved).
+ * 4. A genuine connection-level auth failure (proxy-wide 401 invalid key)
  *    still deactivates the node (terminal "expired").
- * 4. The chatCore classification leaf handleProxyRelayedAccountDeactivated()
- *    keeps the connection active and locks only the failing model.
+ * 5. The chatCore classification leaf handleProxyRelayedAccountDeactivated()
+ *    keeps the connection active, locks only the failing model.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -38,7 +48,7 @@ const auth = await import("../../src/sse/services/auth.ts");
 const accountFallback = await import("../../open-sse/services/accountFallback.ts");
 const { classifyProviderError, PROVIDER_ERROR_TYPES } =
   await import("../../open-sse/services/errorClassifier.ts");
-const { handleProxyRelayedAccountDeactivated, isMultiAccountProxyProvider } =
+const { handleProxyRelayedAccountDeactivated, isMultiAccountProxyConnection } =
   await import("../../open-sse/handlers/chatCore/accountDeactivatedFailure.ts");
 
 // Shape of the incident node: a dynamic compatible-provider chat node.
@@ -57,12 +67,25 @@ async function resetStorage() {
   fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
 }
 
-async function seedCpaProxyConnection() {
+async function seedCpaProxyConnection(overrides: Record<string, unknown> = {}) {
   return providersDb.createProviderConnection({
     provider: CPA_PROVIDER,
     authType: "apikey",
     name: "CLIProxyAPI @ Homelab (test)",
     apiKey: "cpa-proxy-key", // pragma: allowlist secret
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { multiAccountProxy: true, ...overrides },
+  });
+}
+
+async function seedDirectCompatibleConnection() {
+  // A direct single-account compatible endpoint — NOT flagged as a proxy.
+  return providersDb.createProviderConnection({
+    provider: "openai-compatible-chat-direct1",
+    authType: "apikey",
+    name: "direct compatible endpoint (test)",
+    apiKey: "direct-compatible-key", // pragma: allowlist secret
     isActive: true,
     testStatus: "active",
   });
@@ -73,11 +96,20 @@ test("classifier pin: the ToS-ban 403 still classifies ACCOUNT_DEACTIVATED on a 
     classifyProviderError(403, TOS_BAN_BODY, CPA_PROVIDER),
     PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED
   );
-  assert.equal(isMultiAccountProxyProvider(CPA_PROVIDER), true);
-  assert.equal(isMultiAccountProxyProvider("openai"), false, "built-in providers stay terminal");
+  assert.equal(isMultiAccountProxyConnection(CPA_PROVIDER, { multiAccountProxy: true }), true);
+  assert.equal(
+    isMultiAccountProxyConnection("openai", {}),
+    false,
+    "built-in providers stay terminal"
+  );
+  assert.equal(
+    isMultiAccountProxyConnection(CPA_PROVIDER, {}),
+    false,
+    "unflagged compatible provider is not treated as multiplexed"
+  );
 });
 
-test("per-account ToS ban 403 does NOT deactivate the multi-account proxy connection", async () => {
+test("flagged multi-account proxy: per-account ToS ban 403 does NOT deactivate the connection", async () => {
   await resetStorage();
   // Incident conditions: auto-disable ON (the setting that flipped is_active=0).
   await settingsDb.updateSettings({ autoDisableBannedAccounts: true });
@@ -124,6 +156,34 @@ test("per-account ToS ban 403 does NOT deactivate the multi-account proxy connec
   assert.equal(siblingLockout, null);
 });
 
+test("direct compatible provider (unflagged): account-deactivated 403 still deactivates the node", async () => {
+  await resetStorage();
+  await settingsDb.updateSettings({ autoDisableBannedAccounts: true });
+  const conn = await seedDirectCompatibleConnection();
+  const connId = String((conn as { id: string }).id);
+
+  const result = await auth.markAccountUnavailable(
+    connId,
+    403,
+    TOS_BAN_BODY,
+    "openai-compatible-chat-direct1",
+    "some-model"
+  );
+  assert.equal(result.shouldFallback, true);
+
+  const after = await providersDb.getProviderConnectionById(connId);
+  assert.equal(after.testStatus, "banned", "direct compatible endpoint is terminally deactivated");
+  assert.equal(after.isActive, false, "direct endpoint is_active flipped off");
+  assert.equal(after.lastErrorType, "account_deactivated");
+  assert.equal(Number(after.errorCode), 403);
+
+  // No model lockout on the whole-connection path.
+  assert.equal(
+    accountFallback.getModelLockoutInfo("openai-compatible-chat-direct1", connId, "some-model"),
+    null
+  );
+});
+
 test("connection-level auth failure (proxy-wide 401) still deactivates the node", async () => {
   await resetStorage();
   await settingsDb.updateSettings({ autoDisableBannedAccounts: true });
@@ -141,7 +201,6 @@ test("connection-level auth failure (proxy-wide 401) still deactivates the node"
 
   const after = await providersDb.getProviderConnectionById(connId);
   assert.equal(after.testStatus, "expired", "genuine proxy-wide 401 stays terminal (expired)");
-  // No model-scoped downgrade on the connection-level path.
   const lockout = accountFallback.getModelLockoutInfo(CPA_PROVIDER, connId, "claude-opus-5-6");
   assert.equal(lockout, null);
 });
@@ -157,6 +216,8 @@ test("chatCore leaf: proxy-relayed account ban keeps the connection active, lock
     statusCode: 403,
     message: TOS_BAN_BODY,
     targetModel: "gemini-3.1-flash-lite",
+    providerProfile: null,
+    maxCooldownMs: 1_800_000,
   });
 
   const after = await providersDb.getProviderConnectionById(connId);

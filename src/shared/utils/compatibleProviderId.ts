@@ -41,3 +41,25 @@ const COMPATIBLE_PROVIDER_ID_PATTERN = new RegExp(
 export function isCompatibleProviderConnectionId(providerId: string | null | undefined): boolean {
   return typeof providerId === "string" && COMPATIBLE_PROVIDER_ID_PATTERN.test(providerId);
 }
+
+/**
+ * True when a connection is an operator-flagged multi-account proxy: its
+ * provider id matches a dynamic compatible-provider shape AND its
+ * provider-specific data opts in with `multiAccountProxy: true`.
+ *
+ * The ID pattern alone is NOT sufficient to scope a ban: a direct single-
+ * account compatible endpoint must keep the existing whole-connection
+ * deactivation behaviour (intentional upstream bans are not bypassed, and a
+ * direct endpoint whose own account is disabled IS a connection-level
+ * failure). Only connections the operator has explicitly marked as
+ * multiplexing many upstream accounts behind one credential get the
+ * per-account scoping (aidev-n1tz).
+ */
+export function isMultiAccountProxyConnection(
+  provider: string | null | undefined,
+  providerSpecificData: Record<string, unknown> | null | undefined
+): boolean {
+  return (
+    isCompatibleProviderConnectionId(provider) && providerSpecificData?.multiAccountProxy === true
+  );
+}

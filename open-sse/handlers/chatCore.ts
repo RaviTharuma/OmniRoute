@@ -168,7 +168,7 @@ import { connectionHasExtraKeys } from "../services/apiKeyRotator.ts";
 import { shouldKeepConnectionActiveOnRateLimit } from "./chatCore/rateLimitConnectionGuard.ts";
 import {
   handleProxyRelayedAccountDeactivated,
-  isMultiAccountProxyProvider,
+  isMultiAccountProxyConnection,
 } from "./chatCore/accountDeactivatedFailure.ts";
 import { recordKeyHealthStatus as recordKeyHealthStatusFor } from "./chatCore/keyHealth.ts";
 import { getSkillsModelIdForFormat } from "./chatCore/skillsFormat.ts";
@@ -2737,17 +2737,25 @@ async function handleChatCoreInner({
             );
           }
         } else if (errorType === PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED) {
-          if (isMultiAccountProxyProvider(provider)) {
-            // aidev-n1tz: compatible-provider nodes are multi-account proxies —
-            // a relayed vendor ToS ban deactivates ONE upstream account inside
-            // the proxy, not the connection. Scope the failure to the failing
-            // model; sibling models/accounts keep serving.
+          // aidev-n1tz: scope a relayed per-account ban to the failing model
+          // only when the operator has flagged the connection as a
+          // multi-account proxy (providerSpecificData.multiAccountProxy).
+          // A direct single-account compatible endpoint keeps whole-connection
+          // deactivation — intentional upstream bans are not bypassed.
+          if (
+            isMultiAccountProxyConnection(
+              provider,
+              (credentials?.providerSpecificData as Record<string, unknown> | undefined)
+            )
+          ) {
             await handleProxyRelayedAccountDeactivated({
               connectionId: errorConnectionId,
               provider: String(provider),
               statusCode,
               message: persistentMessage,
               targetModel,
+              providerProfile: effectiveProviderProfile,
+              maxCooldownMs: mlSettings.maxCooldownMs,
             });
             console.warn(
               `[provider] Node ${errorConnectionId} upstream account deactivated for ${targetModel ?? "request"} (${statusCode}) -- multi-account proxy, model excluded, connection stays active`

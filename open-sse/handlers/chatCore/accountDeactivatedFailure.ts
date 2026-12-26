@@ -1,77 +1,80 @@
 /**
- * chatCore leaf for PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED on a
- * compatible-provider connection (aidev-n1tz).
+ * chatCore leaf for PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED on an
+ * operator-flagged multi-account proxy connection (aidev-n1tz).
  *
- * A compatible-provider node (openai-compatible-* / anthropic-compatible-*)
- * is an operator-defined proxy that multiplexes MANY upstream vendor accounts
- * behind one connection credential (e.g. CLIProxyAPI). When the proxy relays a
- * vendor-side ToS ban — Google's 403 "This service has been disabled in this
- * account for violation of Terms of Service" — the banned entity is ONE
+ * A multi-account proxy (CLIProxyAPI) multiplexes MANY upstream vendor
+ * accounts behind one compatible-provider connection credential. When it
+ * relays a vendor ToS ban — Google's 403 "This service has been disabled in
+ * this account for violation of Terms of Service" — the banned entity is ONE
  * account INSIDE the proxy, not the proxy connection itself: the proxy keeps
- * serving the models backed by its other accounts, and typically disables the
- * offending account on its own. Terminal-deactivating the whole connection
- * (testStatus deactivated + isActive 0) killed every model on the node
- * (incident 2026-12-25: node 72e9eab6, prefix cpa).
+ * serving the models backed by its other accounts. Terminal-deactivating the
+ * whole connection (testStatus deactivated + isActive 0) killed every model
+ * on it (incident 2026-12-25: node 72e9eab6, prefix cpa).
  *
- * So on a compatible-provider connection the failure is scoped to the failing
- * MODEL (the identifiable routing unit for the banned account family): a
- * bounded model lockout plus a record-only lastError write, connection stays
- * active. A genuine connection-level auth failure (proxy-wide 401 →
- * UNAUTHORIZED → "expired") is NOT affected and still deactivates the node.
+ * So the failure is scoped to the failing MODEL (the identifiable routing
+ * unit for the banned account family): an escalating, operator-capped model
+ * lockout plus a record-only lastError write, connection stays active.
  *
- * Probe-origin failures already never reach terminal writes
- * (writeTerminalStatus origin gate); this leaf is record-only anyway.
+ * The scoping ONLY applies when the operator has explicitly marked the
+ * connection as multiplexing (`providerSpecificData.multiAccountProxy ===
+ * true`). A direct single-account compatible endpoint keeps the existing
+ * whole-connection deactivation — intentional upstream bans are not bypassed,
+ * and a direct endpoint whose own account is disabled IS a connection-level
+ * failure. A genuine connection-level auth failure (proxy-wide 401 →
+ * UNAUTHORIZED → "expired") is not ACCOUNT_DEACTIVATED and still deactivates
+ * the node.
+ *
+ * ChatCore gates the call with isMultiAccountProxyConnection(); this leaf is
+ * a pure record-only action and never flips isActive or writes a terminal
+ * status (probe-origin failures are isolated by writeTerminalStatus's origin
+ * gate anyway).
  */
 import { updateProviderConnection } from "@/lib/db/providers";
-import { isCompatibleProviderConnectionId } from "@/shared/utils/compatibleProviderId";
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { COOLDOWN_MS } from "../../config/constants.ts";
-import { lockModel } from "../../services/accountFallback.ts";
+import { isMultiAccountProxyConnection } from "@/shared/utils/compatibleProviderId";
 
-/**
- * Cooldown for the model lockout. Deliberately bounded (not the 1-year
- * `permanent` cooldown the connection-level ACCOUNT_DEACTIVATED path implies):
- * the proxy rotates to its remaining accounts, and the lock re-arms on each
- * repeated failure if the model keeps resolving to banned accounts.
- */
+export { isMultiAccountProxyConnection };
+import { recordModelLockoutFailure, type ProviderProfile } from "../../services/accountFallback.ts";
+
 export const PROXY_RELAYED_ACCOUNT_BAN_MODEL_COOLDOWN_MS = COOLDOWN_MS.rateLimit;
 
-/**
- * True when `provider` is a compatible-provider connection id — the
- * operator-defined multi-account proxy nodes this scoping applies to.
- * Built-in providers (openai, anthropic, ollama-cloud, ...) return false and
- * keep the existing whole-connection ACCOUNT_DEACTIVATED semantics: for them
- * a deactivated-account body IS about the connection's own credential.
- */
-export function isMultiAccountProxyProvider(provider: string | null | undefined): boolean {
-  return isCompatibleProviderConnectionId(provider);
-}
-
-/**
- * Record a proxy-relayed account ban as a MODEL-scoped failure: lock the
- * failing model, persist lastErrorType account_deactivated for observability,
- * and leave the connection active for sibling models/accounts.
- */
-export async function handleProxyRelayedAccountDeactivated(params: {
+export interface ProxyRelayedAccountDeactivatedParams {
   connectionId: string;
   provider: string;
   statusCode: number;
   message: string;
   targetModel: string | null;
-}): Promise<void> {
-  const { connectionId, provider, statusCode, targetModel } = params;
+  providerProfile: ProviderProfile | null;
+  maxCooldownMs: number | null;
+}
+
+/**
+ * Record a proxy-relayed account ban as a MODEL-scoped failure: an escalating
+ * model lockout (base rateLimit ~2min, capped by maxCooldownMs) plus a
+ * record-only lastErrorType account_deactivated, connection stays active.
+ */
+export async function handleProxyRelayedAccountDeactivated(
+  params: ProxyRelayedAccountDeactivatedParams
+): Promise<void> {
+  const { connectionId, provider, statusCode, targetModel, providerProfile, maxCooldownMs } =
+    params;
   // Sanitize at the write, not only at the caller (docs/security/ERROR_SANITIZATION.md).
   const persistentMessage = sanitizeErrorMessage(params.message) || "Provider request failed";
   const nowIso = new Date().toISOString();
 
   if (targetModel) {
-    lockModel(
+    const lockout = recordModelLockoutFailure(
       provider,
       connectionId,
       targetModel,
       "account_deactivated",
-      PROXY_RELAYED_ACCOUNT_BAN_MODEL_COOLDOWN_MS
+      statusCode,
+      PROXY_RELAYED_ACCOUNT_BAN_MODEL_COOLDOWN_MS,
+      providerProfile,
+      { maxCooldownMs }
     );
+    logModelLockout(provider, targetModel, statusCode, lockout.cooldownMs);
   }
 
   await updateProviderConnection(connectionId, {
@@ -81,5 +84,17 @@ export async function handleProxyRelayedAccountDeactivated(params: {
       : persistentMessage,
     lastErrorAt: nowIso,
     errorCode: statusCode,
-  });
+  }).catch(() => {});
+}
+
+function logModelLockout(
+  provider: string,
+  model: string | null,
+  statusCode: number,
+  cooldownMs: number
+): void {
+  if (!model) return;
+  console.info(
+    `Model-only lockout for ${provider}:${model} — ${statusCode} account_deactivated ${Math.ceil(cooldownMs / 1000)}s (multi-account proxy, connection stays active)`
+  );
 }

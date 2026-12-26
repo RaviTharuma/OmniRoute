@@ -196,7 +196,7 @@ import {
   planNextFromDeckSync,
 } from "@/shared/utils/shuffleDeck";
 import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
-import { isCompatibleProviderConnectionId } from "@/shared/utils/compatibleProviderId";
+import { isMultiAccountProxyConnection } from "@/shared/utils/compatibleProviderId";
 import {
   applyExclusiveConnectionLeasePolicy,
   invalidateManagedConnectionLease,
@@ -3067,7 +3067,12 @@ export async function markAccountUnavailable(
       provider &&
       model &&
       providerErrorType === PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED &&
-      isCompatibleProviderConnectionId(provider)
+      // Scope a relayed per-account ban to the failing model only when the
+      // operator has flagged the connection as a multi-account proxy
+      // (providerSpecificData.multiAccountProxy). A direct single-account
+      // compatible endpoint keeps whole-connection deactivation — intentional
+      // upstream bans are not bypassed.
+      isMultiAccountProxyConnection(provider, conn?.providerSpecificData)
     ) {
       const lockout = recordModelLockoutFailure(
         provider,
