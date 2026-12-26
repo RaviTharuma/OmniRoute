@@ -276,6 +276,7 @@ import {
   recordCoreOwnedAntigravityQuotaState,
   shouldDeferAntigravityQuotaStateToCaller,
 } from "../services/accountFallback.ts";
+import { resolveModelLockoutSettings } from "@/lib/resilience/modelLockoutSettings";
 import { saveIdempotencyWithConfiguredWindow } from "@/lib/idempotencyLayer";
 
 import { computeRequestHash, shouldDeduplicate } from "../services/requestDedup.ts";
@@ -2748,13 +2749,17 @@ async function handleChatCoreInner({
               (credentials?.providerSpecificData as Record<string, unknown> | undefined)
             )
           ) {
+            const mlSettings = resolveModelLockoutSettings(await getCachedSettings());
             await handleProxyRelayedAccountDeactivated({
               connectionId: errorConnectionId,
               provider: String(provider),
               statusCode,
               message: persistentMessage,
               targetModel,
-              providerProfile: effectiveProviderProfile,
+              // providerProfile is null here: the explicit rateLimit baseCooldownMs passed
+              // to recordModelLockoutFailure takes precedence over profile.baseCooldownMs,
+              // so a profile lookup is unnecessary.
+              providerProfile: null,
               maxCooldownMs: mlSettings.maxCooldownMs,
             });
             console.warn(

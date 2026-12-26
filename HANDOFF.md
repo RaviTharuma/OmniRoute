@@ -27,7 +27,7 @@ Durable root-cause fix for aidev-n1tz (P1, OPEN): a per-account ToS ban relayed 
   - `tests/unit/compatible-provider-per-account-ban.test.ts` (new): 5 tests — classifier pin (ToS-ban 403 still ACCOUNT_DEACTIVATED), flagged proxy per-account ban does not deactivate (incl. cooldown == rateLimit proof ~2min), direct unflagged endpoint still deactivates (intentional ban preserved), proxy-wide 401 still terminal "expired", chatCore leaf keeps connection active / locks only failing model / sibling model routable. **All 5 pass.**
 - [OK] Red/green against exact base: base whole-connection deactivates for the flagged proxy (negative control at `55ccad495c` confirmed, isolated worktree removed), fixed passes 5/5 for the flagged proxy AND correctly deactivates the direct endpoint.
 - [OK] Pinned suites 86/86 pass (auth-ollama-cloud-per-model-403-3027 incl. whole-key-403-still-terminal regression, auto-disable-banned, sse-auth, provider-test-account-deactivated, probe-production-path).
-- [OK] `typecheck:core` exit 0; `lint` exit 0; pre-commit gates green; commit `e8eef1d04d` pushed to `fix/per-account-ban-isolation` → PR #5 head.
+- [OK] `typecheck:core` exit 0; `lint` exit 0; `check-api-typecheck` OK (248 pre-existing errors, no regressions — fixed a NEW head-caused TS2304/TS2552 regression in chatCore.ts where `effectiveProviderProfile`/`mlSettings` were undefined; resolved by importing resolveModelLockoutSettings and passing null profile + mlSettings.maxCooldownMs); pre-commit gates green; commit `e8eef1d04d` pushed to `fix/per-account-ban-isolation` → PR #5 head.
 
 ## PENDING
 
