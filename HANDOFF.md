@@ -60,6 +60,32 @@ Reviewer route attempts, in order:
 
 warmupScheduler: its tests ran GREEN in CI Unit Tests shard 8/8 (job 160375964993, success) on the exact head — the local exit-124 hang (two Redis fixture workers since 2026-12-25 23:53 UTC) is environmental, not head-caused; not locally A/B'd.
 
+## Round 2 (current head ad20325e0b, 2026-12-26 ~02:45 UTC)
+
+### CI on the CURRENT head (run 51883032102 + fast-path 51883032133) — 5 red, all pre-existing signatures re-verified
+
+- Docs Sync (Strict, 160407486537): same 14-source i18n drift (CLAUDE.md/README.md/docs/*) — unchanged inputs.
+- Lint (160407486601): same `npm audit --audit-level=critical` lockfile advisories — lockfile unchanged since base.
+- Quality Gates (160407486562): vuln-ratchet 168 vulnerabilities > baseline 27 — same as previous run.
+- Unit Tests 2/8 (160407486807) AND fast-path 2/4 (160407983609): both fail the SAME `perplexity-web-stream-error-boundary.test.ts` with the same four stream-finalization subtests ("isolated Perplexity fixture failed (signal=none)") — the A/B-proven pre-existing failure.
+- New regression tests: 4/4 pass in the current run (Unit Tests 3/8, job 160407486824). Build, E2E (9/9), Security, Integration, PR Test Policy, all other unit shards: green.
+- Head-caused regressions on the current head: none. (Base-vs-head A/B evidence remains scoped to the code head 8dec44b4d8; ad20325e0b is docs-only — code diff byte-identical.)
+
+### Second independent review attempt (`claude -p --model claude-code-opus --allowedTools Read`, bounded, read-only, on ad20325e0b)
+
+- **Silent fallback DETECTED and rejected as the Opus review**: the child SDK logs `[claude-code:unrecognized_model] {"model":"claude-code-opus","query_source":"sdk"}` and the reviewer self-identified as **claude-sonnet-4.5** — same class gap. The launcher model string is not addressable by the child `claude -p` SDK; a PONG through this route does NOT prove Opus served it.
+- Content (second fresh sonnet-4.5 instance, again substantive): **VERDICT: ACCEPT**, 2 low-severity findings + risks. Dispositions:
+  - Finding 1 (no-model divergence auth.ts vs leaf): unreachable from chatCore — `targetModel` is a required `string` (chatCore.ts:2699); auth.ts keeps documented legacy behavior when model is null. Informational.
+  - Finding 2 (leaf flat 2min lock, no escalation): deliberate (leaf comment: re-arms on repeat); flat 2min can never exceed the cap; the incident path (auth.ts) fully complies with escalation + maxCooldownMs cap. **Accepted deviation, documented.**
+  - Risk "side-channel auto-disable on lastErrorType account_deactivated": **VERIFIED CLEARED** — `autoDisabledRevalidation.ts` only sweeps already-inactive connections (getProviderConnections({ isActive: false })) and `isRetestHeldBack` explicitly refuses BAN_ERROR_TYPE; `credentialHealth/cache.ts` INVALID_CREDENTIAL_DIAGNOSES gates combo dispatch on cached probe diagnoses (default-off flag), not on the record-only lastErrorType write. No consumer flips an active connection off from lastErrorType account_deactivated.
+  - Risk "lock-key split": reviewer's claim that recordModelLockoutFailure's key "includes status" is incorrect — the key string is `canonicalProvider:connectionId:lockModel` (status/reason only transform lockModel for not_found/404); both paths share the key (verified, see round 1).
+  - Risk "passthrough-models interception": only with operator-configured passthroughModels on the node; outcome stays model-scoped non-terminal (no recurrence); observability label could differ — noted, not a defect.
+
+### Remaining blocker (acceptance)
+
+- **Opus-class independent review**: every route from this seat is currently blocked — OpenRouter key hard limit; omniroute MCP scope; codex/CPA reconnect drops (3×); child SDK cannot address the launcher model (silent fallback detected twice); explicit `claude-opus-5-6`/`claude-opus-5-5` 429 until ~04:02 UTC. A timed probe fires at ~04:10 UTC (background task); on PONG the bounded Read-only Opus review runs on the current SHA with serving-model verification (self-identification + absence of the unrecognized_model line).
+- Until then, acceptance rests on: two substantive independent sonnet-4.5 reviews (both ACCEPT), all reviewer findings/risks verified or dispositioned in code, red/green A/B, pinned suites 86/86, CI green except pre-existing failures.
+
 ## Open decisions
 
 - Cooldown base for banned model lockout: explicit `COOLDOWN_MS.rateLimit` (2min) instead of `profile.baseCooldownMs` (3s apikey transientCooldown) — pinned by test cooldown assertion.
