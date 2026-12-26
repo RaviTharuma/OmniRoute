@@ -166,6 +166,10 @@ import { updateProviderConnection, getProviderConnectionById } from "@/lib/db/pr
 
 import { connectionHasExtraKeys } from "../services/apiKeyRotator.ts";
 import { shouldKeepConnectionActiveOnRateLimit } from "./chatCore/rateLimitConnectionGuard.ts";
+import {
+  handleProxyRelayedAccountDeactivated,
+  isMultiAccountProxyProvider,
+} from "./chatCore/accountDeactivatedFailure.ts";
 import { recordKeyHealthStatus as recordKeyHealthStatusFor } from "./chatCore/keyHealth.ts";
 import { getSkillsModelIdForFormat } from "./chatCore/skillsFormat.ts";
 import { isSemaphoreCapacityError, getSafeErrorMetadata } from "./chatCore/streamErrorResult.ts";
@@ -2733,7 +2737,22 @@ async function handleChatCoreInner({
             );
           }
         } else if (errorType === PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED) {
-          if (
+          if (isMultiAccountProxyProvider(provider)) {
+            // aidev-n1tz: compatible-provider nodes are multi-account proxies —
+            // a relayed vendor ToS ban deactivates ONE upstream account inside
+            // the proxy, not the connection. Scope the failure to the failing
+            // model; sibling models/accounts keep serving.
+            await handleProxyRelayedAccountDeactivated({
+              connectionId: errorConnectionId,
+              provider: String(provider),
+              statusCode,
+              message: persistentMessage,
+              targetModel,
+            });
+            console.warn(
+              `[provider] Node ${errorConnectionId} upstream account deactivated for ${targetModel ?? "request"} (${statusCode}) -- multi-account proxy, model excluded, connection stays active`
+            );
+          } else if (
             connectionHasExtraKeys(
               errorConnectionId,
               (credentials?.providerSpecificData as Record<string, unknown> | undefined)

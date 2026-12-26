@@ -196,6 +196,7 @@ import {
   planNextFromDeckSync,
 } from "@/shared/utils/shuffleDeck";
 import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
+import { isCompatibleProviderConnectionId } from "@/shared/utils/compatibleProviderId";
 import {
   applyExclusiveConnectionLeasePolicy,
   invalidateManagedConnectionLease,
@@ -3044,6 +3045,59 @@ export async function markAccountUnavailable(
     const { shouldFallback, cooldownMs: rawCooldownMs, newBackoffLevel, reason } = result;
     if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
     const providerErrorType = classifyProviderError(status, errorText, provider);
+
+    // aidev-n1tz — per-account ban relayed by a multi-account proxy. A
+    // compatible-provider connection (openai-compatible-* / anthropic-compatible-*)
+    // is an operator-defined proxy multiplexing many upstream vendor accounts behind
+    // one credential. When it relays a vendor ToS ban (403 "This service has been
+    // disabled in this account for violation of Terms of Service"), the banned
+    // entity is ONE account inside the proxy — the proxy itself, and its sibling
+    // accounts, keep serving. The connection-level path below would resolve
+    // terminal "banned"/"deactivated" from the same `permanent` verdict
+    // (checkFallbackError's 1-year cooldown) and auto-disable the whole node,
+    // killing every model on it (incident 2026-12-25: node 72e9eab6, prefix cpa —
+    // one Google account ban switched off cpa/claude-*, cpa/devin/*, cpa/gemini-*).
+    // Scope the failure to the failing MODEL (the identifiable routing unit for
+    // the banned account family), keep the connection active, and persist
+    // lastErrorType account_deactivated for observability. A genuine
+    // connection-level auth failure (proxy-wide 401 → UNAUTHORIZED) does not
+    // match ACCOUNT_DEACTIVATED and still takes the terminal path below.
+    // Without a model the failure cannot be scoped — keep the legacy behavior.
+    if (
+      provider &&
+      model &&
+      providerErrorType === PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED &&
+      isCompatibleProviderConnectionId(provider)
+    ) {
+      const lockout = recordModelLockoutFailure(
+        provider,
+        connectionId,
+        model,
+        PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED,
+        status,
+        // Explicit base: a per-account ban on a multi-account proxy must cool the
+        // failing MODEL for rateLimit (2min), not fall back to the provider
+        // profile's baseCooldownMs — for apikey-category providers (which is how
+        // getRuntimeProviderProfile classifies a dynamic compatible-provider id)
+        // that is transientCooldown = 3s (PROVIDER_PROFILES.apikey), which would
+        // re-probe the banned account every few seconds (incident recurrence).
+        // Escalates per recordModelLockoutFailure, capped by maxCooldownMs.
+        COOLDOWN_MS.rateLimit,
+        effectiveProviderProfile,
+        { ...modelLockoutOptions, maxCooldownMs: mlSettings.maxCooldownMs }
+      );
+      updateProviderConnection(connectionId, {
+        lastErrorType: PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED,
+        lastError: `Upstream account deactivated for ${model} (multi-account proxy) — model excluded, connection stays active`,
+        lastErrorAt: new Date().toISOString(),
+        errorCode: status,
+      }).catch(() => {});
+      log.info(
+        "AUTH",
+        `Model-only lockout for ${provider}:${model} — ${status} account_deactivated ${Math.ceil(lockout.cooldownMs / 1000)}s (multi-account proxy, connection stays active)`
+      );
+      return { shouldFallback: true, cooldownMs: lockout.cooldownMs };
+    }
 
     if (
       isAlibabaModelStudioProvider(provider) &&
